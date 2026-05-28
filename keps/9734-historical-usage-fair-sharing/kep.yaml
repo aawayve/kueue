@@ -14,6 +14,12 @@ approvers:
 see-also:
   - "KEP-1714"
   - "KEP-4136"
+  - "KEP-9876"
+
+# Other KEPs this KEP requires to function. KEP-9876 introduces the
+# `minAdmitDuration` field this KEP relies on as a hard preemption floor.
+requires:
+  - "KEP-9876"
 
 # The target maturity stage in the current dev cycle for this KEP.
 stage: alpha
