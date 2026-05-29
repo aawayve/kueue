@@ -193,6 +193,7 @@ type Cache struct {
 
 	podTracker       *podtracker.Tracker
 	simulatorFactory simulator.Factory
+	hb               historicalBorrowingState
 
 	// initialSync tracks the event sources that fill this cache, so the
 	// scheduler can wait until they have processed their initial lists.
@@ -690,6 +691,7 @@ func (c *Cache) DeleteClusterQueue(cq *kueue.ClusterQueue) {
 	parent := curCq.Parent()
 
 	c.hm.DeleteClusterQueue(cqName)
+	c.clearHistoricalBorrowingSeededLocked("cq", string(cqName))
 	metrics.ClearCacheMetrics(cq.Name)
 	if features.Enabled(features.MetricsForCohorts) {
 		metrics.ClearClusterQueueInfo(cqName)
@@ -749,6 +751,7 @@ func (c *Cache) DeleteCohort(cohortName kueue.CohortReference) {
 	}
 
 	c.hm.DeleteCohort(cohortName)
+	c.clearHistoricalBorrowingSeededLocked("cohort", string(cohortName))
 
 	// If the cohort still exists after deletion, it means
 	// that it has one or more children referencing it.
