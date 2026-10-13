@@ -1480,7 +1480,7 @@ func TestValidate(t *testing.T) {
 				},
 			},
 		},
-		"historical borrowing requires explicit half life and sampling interval": {
+		"historical borrowing requires explicit half life and a valid sampling interval": {
 			featureGates: map[featuregate.Feature]bool{features.HistoricalBorrowingFairSharing: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
@@ -1496,7 +1496,7 @@ func TestValidate(t *testing.T) {
 					Field: "fairSharing.historicalBorrowing.borrowingHalfLifeTime",
 				},
 				&field.Error{
-					Type:  field.ErrorTypeRequired,
+					Type:  field.ErrorTypeInvalid,
 					Field: "fairSharing.historicalBorrowing.borrowingSamplingInterval",
 				},
 			},

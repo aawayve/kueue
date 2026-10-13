@@ -883,8 +883,10 @@ type HistoricalBorrowingConfig struct {
 	BorrowingHalfLifeTime metav1.Duration `json:"borrowingHalfLifeTime"`
 
 	// borrowingSamplingInterval is how often the controller samples current
-	// borrowing and folds it into the decayed borrowing average.
-	// Must be at least 1s. Required when strategy is HistoricalBorrowing.
+	// borrowing and folds it into the decayed borrowing average. Each sample
+	// writes the status of every ClusterQueue and Cohort with remembered
+	// borrowing, so short intervals increase API server load.
+	// Defaults to 5min. Must be at least 1s.
 	BorrowingSamplingInterval metav1.Duration `json:"borrowingSamplingInterval"`
 
 	// borrowingHistoryWeight (k) controls how strongly past borrowing influences

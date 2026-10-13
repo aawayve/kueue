@@ -1000,8 +1000,10 @@ Must be greater than zero. Required when strategy is HistoricalBorrowing.</p>
 </td>
 <td>
    <p>borrowingSamplingInterval is how often the controller samples current
-borrowing and folds it into the decayed borrowing average.
-Must be at least 1s. Required when strategy is HistoricalBorrowing.</p>
+borrowing and folds it into the decayed borrowing average. Each sample
+writes the status of every ClusterQueue and Cohort with remembered
+borrowing, so short intervals increase API server load.
+Defaults to 5min. Must be at least 1s.</p>
 </td>
 </tr>
 <tr><td><code>borrowingHistoryWeight</code><br/>

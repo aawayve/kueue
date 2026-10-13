@@ -767,3 +767,20 @@ func TestSetDefaults_ConfigurationMetricsAccessControl(t *testing.T) {
 		})
 	}
 }
+
+func TestSetDefaults_HistoricalBorrowingSamplingInterval(t *testing.T) {
+	for name, tc := range map[string]struct{ in, want time.Duration }{
+		"unset defaults to 5m": {in: 0, want: 5 * time.Minute},
+		"explicit is kept":     {in: time.Minute, want: time.Minute},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := &Configuration{FairSharing: &FairSharing{
+				HistoricalBorrowing: &HistoricalBorrowingConfig{BorrowingSamplingInterval: metav1.Duration{Duration: tc.in}},
+			}}
+			SetDefaults_Configuration(cfg)
+			if got := cfg.FairSharing.HistoricalBorrowing.BorrowingSamplingInterval.Duration; got != tc.want {
+				t.Errorf("borrowingSamplingInterval = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

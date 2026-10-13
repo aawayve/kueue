@@ -55,10 +55,7 @@ func validateFairSharingStrategy(fs *configapi.FairSharing) field.ErrorList {
 				allErrs = append(allErrs, field.Required(fsHistoricalBorrowingPath.Child("borrowingHalfLifeTime"),
 					"required when strategy is HistoricalBorrowing"))
 			}
-			if d := hb.BorrowingSamplingInterval.Duration; d <= 0 {
-				allErrs = append(allErrs, field.Required(fsHistoricalBorrowingPath.Child("borrowingSamplingInterval"),
-					"required when strategy is HistoricalBorrowing"))
-			} else if d < time.Second {
+			if hb.BorrowingSamplingInterval.Duration < time.Second {
 				allErrs = append(allErrs, field.Invalid(fsHistoricalBorrowingPath.Child("borrowingSamplingInterval"),
 					hb.BorrowingSamplingInterval.String(), "must be at least 1s"))
 			}
