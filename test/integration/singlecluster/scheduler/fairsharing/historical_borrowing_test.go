@@ -22,6 +22,7 @@ import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -609,7 +610,8 @@ var _ = ginkgo.Describe("Scheduler Historical Borrowing Fair Sharing", ginkgo.La
 
 		// b's next workload makes it borrow 1 cpu, as much as a borrows now, so
 		// neither fair-sharing strategy would preempt a on current borrowing
-		// alone; a's remembered borrowing makes it the victim.
+		// alone; a's remembered borrowing keeps its share high after the
+		// removal, so LessThanOrEqualToFinalShare makes it the victim.
 		ginkgo.By("b borrows and preempts a via fair sharing")
 		createWorkloads("b", 1, "1")
 		behavioral.ExpectPreemptedWorkloadsTotalMetric("b", "InCohortFairSharing", 1)
@@ -621,7 +623,8 @@ var _ = ginkgo.Describe("Scheduler Historical Borrowing Fair Sharing", ginkgo.La
 	ginkgo.It("preempts a remembered borrowing cohort to reclaim capacity", func() {
 		// Cohort analogue of the ClusterQueue preemption spec: the seeded history
 		// lives on ch-a, so ch-a's inflated dominant resource share must make its
-		// member CQ the fair-sharing victim when the sibling cohort borrows.
+		// member CQ the LessThanOrEqualToFinalShare victim when the sibling
+		// cohort borrows.
 		startHB(hbFairSharing(time.Second, time.Hour))
 		createFlavor()
 
@@ -653,5 +656,46 @@ var _ = ginkgo.Describe("Scheduler Historical Borrowing Fair Sharing", ginkgo.La
 		integration.FinishEvictionOfWorkloadsInCQ(ctx, k8sClient, cqA, 1)
 		expectReserving("cq-b", 2)
 		expectReserving("cq-a", 1)
+	})
+
+	ginkgo.It("does not preempt on a history-only tie", func() {
+		// a and b borrow the cohort's single lendable cpu with equal workloads,
+		// so only a's remembered borrowing separates them. LessThanInitialShare
+		// passes on the history-adjusted shares (1000 < 1500) but not on current
+		// shares (1000 < 1000), and LessThanOrEqualToFinalShare fails
+		// (1000 <= 500), so b must not preempt a.
+		fs := hbFairSharing(time.Second, time.Hour)
+		startHB(fs)
+		createFlavor()
+
+		preemption := kueue.ClusterQueuePreemption{
+			ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+			WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+		}
+		createQueue(cpuQueue("a", "all", "0").Preemption(preemption).Obj())
+		createQueue(cpuQueue("b", "all", "0").Preemption(preemption).Obj())
+		createQueue(cpuQueue("lender", "all", "1").Obj())
+
+		ginkgo.By("Seeding a with 0.5 cpu of remembered borrowing and restarting the manager")
+		fwk.StopManager(ctx)
+		seedBorrowedCPU("a", "0.5", time.Now().Add(-2*time.Second))
+		startHB(fs)
+		eventuallyBorrowedCPU("a", func(g gomega.Gomega, borrowed resource.Quantity) {
+			g.Expect(borrowed.IsZero()).To(gomega.BeFalse())
+		})
+
+		ginkgo.By("a borrows the lendable cpu, then b asks for the same amount")
+		createWorkloads("a", 1, "1")
+		expectReserving("a", 1)
+		wlA := wls[len(wls)-1]
+		createWorkloads("b", 1, "1")
+		expectPending("b", 1)
+
+		gomega.Consistently(func(g gomega.Gomega) {
+			wl := &kueue.Workload{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wlA), wl)).To(gomega.Succeed())
+			g.Expect(apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeFalse())
+		}, behavioral.LongConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
+		expectPending("b", 1)
 	})
 })

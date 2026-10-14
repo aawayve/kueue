@@ -45,8 +45,10 @@ type dominantResourceShareNode interface {
 // DRS contains the DominantResourceShare for some
 // node, with convenence methods for precise comparison.
 type DRS struct {
-	fairWeight       float64
-	unweightedRatio  float64
+	fairWeight      float64
+	unweightedRatio float64
+	// currentRatio is unweightedRatio without the HistoricalBorrowing term.
+	currentRatio     float64
 	dominantResource corev1.ResourceName
 	// borrowing tracks whether the node currently uses more than its quota on
 	// any resource. Remembered borrowing (HistoricalBorrowing strategy) only
@@ -90,6 +92,13 @@ func (d DRS) IsBorrowingOn(requestedFRs resources.FlavorResourceQuantities) bool
 // FlavorResource present in frs.
 func (d DRS) IsBorrowingOnAny(frs sets.Set[resources.FlavorResource]) bool {
 	return slices.ContainsFunc(d.borrowedFRs, frs.Has)
+}
+
+// WithoutHistory returns the share from current borrowing alone, leaving out
+// the HistoricalBorrowing term. It equals d when the node has no history.
+func (d DRS) WithoutHistory() DRS {
+	d.unweightedRatio = d.currentRatio
+	return d
 }
 
 func (d DRS) isWeightZero() bool {
@@ -192,7 +201,9 @@ func dominantResourceShare(node dominantResourceShareNode, wlReq resources.Flavo
 	lendable := node.parentHRN().getResourceNode().Lendable
 	for rName, b := range borrowing {
 		if lr := lendable[rName]; lr.CmpInt64(0) > 0 {
-			ratio := b.PerThousandOf(lr) + historicalPerThousand(history[rName], lr)
+			cur := b.PerThousandOf(lr)
+			drs.currentRatio = max(drs.currentRatio, cur)
+			ratio := cur + historicalPerThousand(history[rName], lr)
 			// Use alphabetical order to get a deterministic resource name.
 			if ratio > drs.unweightedRatio || (ratio == drs.unweightedRatio && rName < drs.dominantResource) {
 				drs.unweightedRatio = ratio

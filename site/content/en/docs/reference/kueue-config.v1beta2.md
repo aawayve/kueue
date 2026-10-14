@@ -951,9 +951,10 @@ amount a ClusterQueue or Cohort currently uses above its nominal quota.
 This is the default.</li>
 <li>HistoricalBorrowing: the DRS score reflects a half-life decayed average of
 past borrowing, so a ClusterQueue that borrowed recently keeps paying a
-share penalty for a while after it stops. Requires the
-HistoricalBorrowingFairSharing feature gate to be enabled and
-historicalBorrowing to be set.</li>
+share penalty for a while after it stops. LessThanInitialShare must also
+pass on current borrowing alone, so history never breaks a tie.
+Requires the HistoricalBorrowingFairSharing feature gate to be enabled
+and historicalBorrowing to be set.</li>
 </ul>
 </td>
 </tr>

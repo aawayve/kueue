@@ -43,8 +43,11 @@ func LessThanOrEqualToFinalShare(preemptorNewShare PreemptorNewShare, _ TargetOl
 }
 
 // LessThanInitialShare implements rule S2-b in https://sigs.k8s.io/kueue/keps/1714-fair-sharing#choosing-workloads-from-clusterqueues-for-preemption
+// It must also hold on current usage alone, so historical borrowing can block
+// S2-b but never break a tie between equal current shares.
 func LessThanInitialShare(preemptorNewShare PreemptorNewShare, targetOldShare TargetOldShare, _ TargetNewShare) bool {
-	return schdcache.CompareDRS(schdcache.DRS(preemptorNewShare), schdcache.DRS(targetOldShare)) < 0
+	p, t := schdcache.DRS(preemptorNewShare), schdcache.DRS(targetOldShare)
+	return schdcache.CompareDRS(p, t) < 0 && schdcache.CompareDRS(p.WithoutHistory(), t.WithoutHistory()) < 0
 }
 
 func Enabled(pfs *config.FairSharing) bool {

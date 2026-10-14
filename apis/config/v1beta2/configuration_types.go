@@ -852,9 +852,10 @@ type FairSharing struct {
 	//   This is the default.
 	// - HistoricalBorrowing: the DRS score reflects a half-life decayed average of
 	//   past borrowing, so a ClusterQueue that borrowed recently keeps paying a
-	//   share penalty for a while after it stops. Requires the
-	//   HistoricalBorrowingFairSharing feature gate to be enabled and
-	//   historicalBorrowing to be set.
+	//   share penalty for a while after it stops. LessThanInitialShare must also
+	//   pass on current borrowing alone, so history never breaks a tie.
+	//   Requires the HistoricalBorrowingFairSharing feature gate to be enabled
+	//   and historicalBorrowing to be set.
 	// +optional
 	Strategy DRSStrategy `json:"strategy,omitempty"`
 

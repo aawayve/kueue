@@ -107,6 +107,37 @@ func TestHistoricalBorrowingSkipsZeroWeight(t *testing.T) {
 	}
 }
 
+// TestDRSWithoutHistory verifies that WithoutHistory drops only the history
+// term: a remembered-then-idle node returns to zero, a borrowing node returns to
+// its plain Borrowing share, and two equal current borrowers tie again.
+func TestDRSWithoutHistory(t *testing.T) {
+	t.Run("remembered then idle sibling", func(t *testing.T) {
+		drs := dominantResourceShare(rememberCPUBorrowing(newTwoCQCohortCache(t), "cqA"), nil)
+		if drs.IsZero() || !drs.WithoutHistory().IsZero() {
+			t.Fatalf("expected non-zero DRS that is zero without history, got %+v", drs)
+		}
+	})
+	t.Run("borrowing with history", func(t *testing.T) {
+		cache := newCatchupCache(t, historicalBorrowingCfg(), 1, 1)
+		cqA, cqB := cache.hm.ClusterQueue("cqA"), cache.hm.ClusterQueue("cqB")
+		addUsage(cqA, cpuFR, cpuCores(1))
+		addUsage(cqB, cpuFR, cpuCores(1))
+		seedCPUHistory(&cqA.resourceNode, cpuCores(5))
+		a := dominantResourceShare(cqA, nil)
+		b := dominantResourceShare(cqB, nil)
+		if CompareDRS(b, a) >= 0 {
+			t.Fatalf("expected history to rank cqA above cqB: a=%+v b=%+v", a, b)
+		}
+		if got := CompareDRS(b.WithoutHistory(), a.WithoutHistory()); got != 0 {
+			t.Fatalf("expected equal current borrowers to tie without history, CompareDRS=%d", got)
+		}
+		seedCPUHistoryK(&cqA.resourceNode, cpuCores(5), 0)
+		if got := CompareDRS(a.WithoutHistory(), dominantResourceShare(cqA, nil)); got != 0 {
+			t.Fatalf("expected WithoutHistory to match the k=0 share, CompareDRS=%d", got)
+		}
+	})
+}
+
 func TestBorrowingAlphaRate(t *testing.T) {
 	cases := map[string]struct {
 		elapsed, halfLife float64
