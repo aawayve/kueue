@@ -158,6 +158,7 @@ func SetDefaults_Configuration(cfg *Configuration) {
 	if fs := cfg.FairSharing; fs != nil && fs.HistoricalBorrowing != nil {
 		hb := fs.HistoricalBorrowing
 		hb.BorrowingSamplingInterval.Duration = cmp.Or(hb.BorrowingSamplingInterval.Duration, 5*time.Minute)
+		hb.BorrowingHistoryWeight = cmp.Or(hb.BorrowingHistoryWeight, new(1.0))
 	}
 	cfg.VisibilityServer = cmp.Or(cfg.VisibilityServer, &VisibilityServerConfiguration{})
 	cfg.VisibilityServer.BindPort = cmp.Or(cfg.VisibilityServer.BindPort, new(int32(DefaultVisibilityBindPort)))

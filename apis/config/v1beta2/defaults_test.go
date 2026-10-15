@@ -731,7 +731,7 @@ func TestSetDefaults_Configuration(t *testing.T) {
 				WaitForPodsReady: defaultWaitForPodsReady,
 			},
 		},
-		"defaulting fairSharing.historicalBorrowing.borrowingSamplingInterval": {
+		"defaulting fairSharing.historicalBorrowing": {
 			original: &Configuration{
 				InternalCertManagement: &InternalCertManagement{
 					Enable: new(false),
@@ -750,6 +750,7 @@ func TestSetDefaults_Configuration(t *testing.T) {
 				FairSharing: &FairSharing{
 					HistoricalBorrowing: &HistoricalBorrowingConfig{
 						BorrowingSamplingInterval: metav1.Duration{Duration: 5 * time.Minute},
+						BorrowingHistoryWeight:    new(1.0),
 					},
 				},
 				Integrations:                 defaultIntegrations,
@@ -759,7 +760,7 @@ func TestSetDefaults_Configuration(t *testing.T) {
 				WaitForPodsReady:             defaultWaitForPodsReady,
 			},
 		},
-		"respecting provided fairSharing.historicalBorrowing.borrowingSamplingInterval": {
+		"respecting provided fairSharing.historicalBorrowing": {
 			original: &Configuration{
 				InternalCertManagement: &InternalCertManagement{
 					Enable: new(false),
@@ -767,6 +768,7 @@ func TestSetDefaults_Configuration(t *testing.T) {
 				FairSharing: &FairSharing{
 					HistoricalBorrowing: &HistoricalBorrowingConfig{
 						BorrowingSamplingInterval: metav1.Duration{Duration: time.Minute},
+						BorrowingHistoryWeight:    new(2.0),
 					},
 				},
 			},
@@ -780,6 +782,7 @@ func TestSetDefaults_Configuration(t *testing.T) {
 				FairSharing: &FairSharing{
 					HistoricalBorrowing: &HistoricalBorrowingConfig{
 						BorrowingSamplingInterval: metav1.Duration{Duration: time.Minute},
+						BorrowingHistoryWeight:    new(2.0),
 					},
 				},
 				Integrations:                 defaultIntegrations,

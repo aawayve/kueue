@@ -117,13 +117,12 @@ func historicalPerThousand(h float64, lendable resources.Amount) float64 {
 // previous sample and drives how much weight the new reading gets (alpha).
 // Resources no longer borrowed decay toward zero and are dropped once they fall
 // below historicalBorrowingEpsilon.
-func sampleHistoricalBorrowing(node hierarchicalResourceNode, elapsed, halfLife time.Duration) {
+func sampleHistoricalBorrowing(rn *resourceNode, elapsed, halfLife time.Duration) {
 	alpha := borrowingAlphaRate(elapsed.Seconds(), halfLife.Seconds())
 	if alpha == 0 {
 		return
 	}
-	rn := node.getResourceNode()
-	current := currentBorrowingByResource(rn)
+	current := currentBorrowingByResource(*rn)
 	// Iterate the union of currently-borrowed and previously-tracked resources so
 	// each is updated exactly once.
 	resourceNames := sets.New[corev1.ResourceName]()
@@ -157,8 +156,7 @@ func sampleHistoricalBorrowing(node hierarchicalResourceNode, elapsed, halfLife 
 //     deny a brand-new or returning team its catch-up credit: with the additive
 //     fold its EMA would already equal its current borrowing, so it would be
 //     scored as a heavy past borrower from the first tick.
-func seedHistoricalBorrowingNode(node hierarchicalResourceNode, status *kueue.HistoricalBorrowingStatus) {
-	rn := node.getResourceNode()
+func seedHistoricalBorrowingNode(rn *resourceNode, status *kueue.HistoricalBorrowingStatus) {
 	if status == nil {
 		return
 	}
@@ -193,7 +191,8 @@ func historicalBorrowingToResourceList(hb map[corev1.ResourceName]float64) corev
 }
 
 // quantityToHistoricalBorrowing converts a persisted quantity back to the EMA's
-// accounting units (milliCPU for cpu, whole units otherwise).
+// accounting units (milliCPU for cpu, whole units otherwise, matching
+// resources.AmountFromQuantity).
 func quantityToHistoricalBorrowing(r corev1.ResourceName, q resource.Quantity) float64 {
 	v := q.AsApproximateFloat64()
 	if r == corev1.ResourceCPU {

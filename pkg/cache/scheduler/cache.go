@@ -513,7 +513,7 @@ func (c *Cache) AddClusterQueue(ctx context.Context, cq *kueue.ClusterQueue) err
 	if err != nil {
 		return err
 	}
-	c.loadHistoricalBorrowingOnAddLocked(historicalSeededKey("cq", cq.Name), cqImpl, &cqImpl.resourceNode, cq.Status.FairSharing)
+	c.loadHistoricalBorrowingOnAddLocked(historicalSeededKey("cq", cq.Name), &cqImpl.resourceNode, cq.Status.FairSharing)
 
 	// On controller restart, an add ClusterQueue event may come after
 	// add queue and workload, so here we explicitly list and add existing queues
@@ -713,7 +713,7 @@ func (c *Cache) AddOrUpdateCohort(apiCohort *kueue.Cohort) error {
 	cohortName := kueue.CohortReference(apiCohort.Name)
 	c.hm.AddCohort(cohortName)
 	cohort := c.hm.Cohort(cohortName)
-	c.loadHistoricalBorrowingOnAddLocked(historicalSeededKey("cohort", apiCohort.Name), cohort, &cohort.resourceNode, apiCohort.Status.FairSharing)
+	c.loadHistoricalBorrowingOnAddLocked(historicalSeededKey("cohort", apiCohort.Name), &cohort.resourceNode, apiCohort.Status.FairSharing)
 	wasCyclic := hierarchy.HasCycle(cohort)
 	oldParent := cohort.Parent()
 	c.hm.UpdateCohortEdge(cohortName, apiCohort.Spec.ParentName)

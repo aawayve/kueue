@@ -131,14 +131,14 @@ func (c *Cache) initHistoricalBorrowingLastSampleLocked() {
 // the persisted LastUpdate, so the next sample also decays across a restart or
 // failover, or at now for a node without saved state. The leader never reloads
 // its own writes: it persists LastUpdate equal to its in-memory sample time.
-func (c *Cache) loadIfNewerLocked(key string, node hierarchicalResourceNode, status *kueue.HistoricalBorrowingStatus, now time.Time) {
+func (c *Cache) loadIfNewerLocked(key string, rn *resourceNode, status *kueue.HistoricalBorrowingStatus, now time.Time) {
 	c.initHistoricalBorrowingLastSampleLocked()
 	last, loaded := c.hb.lastSample[key]
 	if loaded && (status == nil || !status.LastUpdate.After(last)) {
 		return
 	}
-	clear(node.getResourceNode().HistoricalBorrowing)
-	seedHistoricalBorrowingNode(node, status)
+	clear(rn.HistoricalBorrowing)
+	seedHistoricalBorrowingNode(rn, status)
 	c.hb.lastSample[key] = now
 	if status != nil && !status.LastUpdate.IsZero() {
 		c.hb.lastSample[key] = status.LastUpdate.Time
@@ -148,7 +148,7 @@ func (c *Cache) loadIfNewerLocked(key string, node hierarchicalResourceNode, sta
 // loadHistoricalBorrowingOnAddLocked loads saved history when the cache first
 // sees a ClusterQueue or Cohort, so the scheduler never snapshots the node
 // without it after a restart.
-func (c *Cache) loadHistoricalBorrowingOnAddLocked(key string, node hierarchicalResourceNode, rn *resourceNode, fs *kueue.FairSharingStatus) {
+func (c *Cache) loadHistoricalBorrowingOnAddLocked(key string, rn *resourceNode, fs *kueue.FairSharingStatus) {
 	if !c.HistoricalBorrowingActive() {
 		return
 	}
@@ -157,7 +157,7 @@ func (c *Cache) loadHistoricalBorrowingOnAddLocked(key string, node hierarchical
 		status = fs.HistoricalBorrowingStatus
 	}
 	c.ensureHistoricalBorrowingNodeLocked(rn)
-	c.loadIfNewerLocked(key, node, status, c.hb.clock.Now().Truncate(time.Second))
+	c.loadIfNewerLocked(key, rn, status, c.hb.clock.Now().Truncate(time.Second))
 }
 
 // forgetCohortHistoricalBorrowingLocked drops a deleted Cohort's history. A
@@ -170,59 +170,60 @@ func (c *Cache) forgetCohortHistoricalBorrowingLocked(name kueue.CohortReference
 	}
 }
 
-// syncHistoricalBorrowingLocked loads status if it is newer than memory and,
-// on the leader, applies an EMA sample once a sampling interval has passed since
-// the previous one. Otherwise it returns the remaining wait (zero for
-// non-leaders) and leaves the EMA untouched.
-func (c *Cache) syncHistoricalBorrowingLocked(
+// syncHistoricalBorrowing loads status if it is newer than memory and, on the
+// leader, applies an EMA sample once a sampling interval has passed since the
+// previous one. It returns the resulting persisted status, the delay until the
+// next reconcile, and whether a sample was taken.
+func (c *Cache) syncHistoricalBorrowing(
 	key string,
-	node hierarchicalResourceNode,
-	rn *resourceNode,
+	lookup func() *resourceNode,
 	status *kueue.HistoricalBorrowingStatus,
 	now time.Time,
 	leader bool,
-) (*kueue.HistoricalBorrowingStatus, time.Duration) {
-	c.ensureHistoricalBorrowingNodeLocked(rn)
-	c.loadIfNewerLocked(key, node, status, now)
-	if !leader {
-		return nil, 0
-	}
-	interval := c.hb.cfg.BorrowingSamplingInterval.Duration
-	// A last sample in the future (clock skew in a restored LastUpdate) would
-	// give a negative alpha and move the EMA the wrong way.
-	elapsed := max(0, now.Sub(c.hb.lastSample[key]))
-	if elapsed < interval {
-		return nil, interval - elapsed
-	}
-	sampleHistoricalBorrowing(node, elapsed, c.hb.cfg.BorrowingHalfLifeTime.Duration)
-	c.hb.lastSample[key] = now
-	return historicalBorrowingStatus(node, now), 0
-}
-
-// SyncCQHistoricalBorrowing loads the ClusterQueue's persisted history if it is
-// newer than memory and, when leader, samples it. A positive wait means no
-// sample was taken yet and is the time until the next one is due. The returned
-// found reports whether the ClusterQueue is present in the cache; it is false
-// when the strategy is inactive or the node is not (yet) cached, which lets
-// callers tell "not sampled" apart from "sampled and decayed to empty" (the
-// latter returns a nil status, zero wait and found==true).
-func (c *Cache) SyncCQHistoricalBorrowing(
-	name kueue.ClusterQueueReference,
-	status *kueue.HistoricalBorrowingStatus,
-	now time.Time,
-	leader bool,
-) (newStatus *kueue.HistoricalBorrowingStatus, wait time.Duration, found bool) {
+) (newStatus *kueue.HistoricalBorrowingStatus, requeueAfter time.Duration, sampled bool) {
 	if !c.HistoricalBorrowingActive() {
 		return nil, 0, false
 	}
 	c.Lock()
 	defer c.Unlock()
-	cq := c.hm.ClusterQueue(name)
-	if cq == nil {
-		return nil, 0, false
+	interval := c.hb.cfg.BorrowingSamplingInterval.Duration
+	rn := lookup()
+	if rn == nil {
+		return nil, interval, false
 	}
-	newStatus, wait = c.syncHistoricalBorrowingLocked(historicalSeededKey("cq", string(name)), cq, &cq.resourceNode, status, now, leader)
-	return newStatus, wait, true
+	c.ensureHistoricalBorrowingNodeLocked(rn)
+	c.loadIfNewerLocked(key, rn, status, now)
+	if !leader {
+		return nil, interval, false
+	}
+	// A last sample in the future (clock skew in a restored LastUpdate) would
+	// give a negative alpha and move the EMA the wrong way.
+	elapsed := max(0, now.Sub(c.hb.lastSample[key]))
+	if elapsed < interval {
+		return nil, interval - elapsed, false
+	}
+	sampleHistoricalBorrowing(rn, elapsed, c.hb.cfg.BorrowingHalfLifeTime.Duration)
+	c.hb.lastSample[key] = now
+	return historicalBorrowingStatus(rn, now), interval, true
+}
+
+// SyncCQHistoricalBorrowing loads the ClusterQueue's persisted history if it is
+// newer than memory and, when leader, samples it once a sampling interval has
+// elapsed. It returns the resulting status, the delay until the next reconcile,
+// and whether a sample was taken (so callers can tell "not sampled" apart from
+// "sampled and decayed to empty", which returns a nil status with sampled==true).
+func (c *Cache) SyncCQHistoricalBorrowing(
+	name kueue.ClusterQueueReference,
+	status *kueue.HistoricalBorrowingStatus,
+	now time.Time,
+	leader bool,
+) (newStatus *kueue.HistoricalBorrowingStatus, requeueAfter time.Duration, sampled bool) {
+	return c.syncHistoricalBorrowing(historicalSeededKey("cq", string(name)), func() *resourceNode {
+		if cq := c.hm.ClusterQueue(name); cq != nil {
+			return &cq.resourceNode
+		}
+		return nil
+	}, status, now, leader)
 }
 
 // SyncCohortHistoricalBorrowing is SyncCQHistoricalBorrowing for a Cohort.
@@ -231,27 +232,21 @@ func (c *Cache) SyncCohortHistoricalBorrowing(
 	status *kueue.HistoricalBorrowingStatus,
 	now time.Time,
 	leader bool,
-) (newStatus *kueue.HistoricalBorrowingStatus, wait time.Duration, found bool) {
-	if !c.HistoricalBorrowingActive() {
-		return nil, 0, false
-	}
-	c.Lock()
-	defer c.Unlock()
-	cohort := c.hm.Cohort(name)
-	if cohort == nil {
-		return nil, 0, false
-	}
-	newStatus, wait = c.syncHistoricalBorrowingLocked(historicalSeededKey("cohort", string(name)), cohort, &cohort.resourceNode, status, now, leader)
-	return newStatus, wait, true
+) (newStatus *kueue.HistoricalBorrowingStatus, requeueAfter time.Duration, sampled bool) {
+	return c.syncHistoricalBorrowing(historicalSeededKey("cohort", string(name)), func() *resourceNode {
+		if cohort := c.hm.Cohort(name); cohort != nil {
+			return &cohort.resourceNode
+		}
+		return nil
+	}, status, now, leader)
 }
 
-func historicalBorrowingStatus(node hierarchicalResourceNode, now time.Time) *kueue.HistoricalBorrowingStatus {
-	hb := node.getResourceNode().HistoricalBorrowing
-	if len(hb) == 0 {
+func historicalBorrowingStatus(rn *resourceNode, now time.Time) *kueue.HistoricalBorrowingStatus {
+	if len(rn.HistoricalBorrowing) == 0 {
 		return nil
 	}
 	return &kueue.HistoricalBorrowingStatus{
-		BorrowedResources: historicalBorrowingToResourceList(hb),
+		BorrowedResources: historicalBorrowingToResourceList(rn.HistoricalBorrowing),
 		LastUpdate:        metav1.NewTime(now),
 	}
 }

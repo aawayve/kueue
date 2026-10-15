@@ -94,7 +94,7 @@ func newHBCQFixture(
 	if err := cache.AddClusterQueue(ctx, cq); err != nil {
 		t.Fatalf("AddClusterQueue: %v", err)
 	}
-	r := newHistoricalBorrowingCQReconciler(cl, cache, cfg, electedChan())
+	r := newHistoricalBorrowingCQReconciler(cl, cache, electedChan())
 	r.clock = clk
 	return r, cl
 }
@@ -266,7 +266,7 @@ func TestHBControllerReconcile(t *testing.T) {
 				cl = utiltesting.NewClientBuilder().WithObjects(cq).WithStatusSubresource(cq).Build()
 				features.SetFeatureGateDuringTest(t, features.HistoricalBorrowingFairSharing, true)
 				cache := schdcache.New(cl, schdcache.WithFairSharing(true), schdcache.WithHistoricalBorrowing(hbControllerCfg()))
-				r = newHistoricalBorrowingCQReconciler(cl, cache, hbControllerCfg(), electedChan())
+				r = newHistoricalBorrowingCQReconciler(cl, cache, electedChan())
 				r.clock = clk
 			} else {
 				r, cl = newHBCQFixture(t, clk, cohortWithCPU("20", tc.flavors...), cq, tc.active)
@@ -388,7 +388,7 @@ func TestHBControllerNonLeaderLoadsWithoutWriting(t *testing.T) {
 // TestHBControllerStatusChangedPredicate verifies only changes to the
 // historical borrowing status pass the update filter.
 func TestHBControllerStatusChangedPredicate(t *testing.T) {
-	r := newHistoricalBorrowingCQReconciler(nil, nil, hbControllerCfg(), electedChan())
+	r := newHistoricalBorrowingCQReconciler(nil, nil, electedChan())
 	now := time.Now()
 	base := cqWithCPU("cq", "10").Obj()
 	base.Status.FairSharing = hbStatus("5", now)
@@ -478,7 +478,7 @@ func TestHBControllerCohortSamplesAndPersists(t *testing.T) {
 	if err := cache.AddOrUpdateCohort(cohort); err != nil {
 		t.Fatalf("AddOrUpdateCohort: %v", err)
 	}
-	r := newHistoricalBorrowingCohortReconciler(cl, cache, cfg, electedChan())
+	r := newHistoricalBorrowingCohortReconciler(cl, cache, electedChan())
 	r.clock = clk
 
 	res, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cohort)})

@@ -138,7 +138,7 @@ func SetupControllers(mgr ctrl.Manager, qManager *qcache.Manager, cc *schdcache.
 		return "Workload", err
 	}
 
-	if failedCtrl, err := setupHistoricalBorrowingControllers(mgr, cc, cfg); err != nil {
+	if failedCtrl, err := setupHistoricalBorrowingControllers(mgr, cc); err != nil {
 		return failedCtrl, err
 	}
 

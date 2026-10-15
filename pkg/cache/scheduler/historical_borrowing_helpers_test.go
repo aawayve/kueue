@@ -22,8 +22,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
-	featuregatetesting "k8s.io/component-base/featuregate/testing"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -52,8 +50,8 @@ func sampleCQAfter(c *Cache, name kueue.ClusterQueueReference, elapsed time.Dura
 	now := time.Now()
 	c.initHistoricalBorrowingLastSampleLocked()
 	c.hb.lastSample[historicalSeededKey("cq", string(name))] = now.Add(-elapsed)
-	status, _, found := c.SyncCQHistoricalBorrowing(name, nil, now, true)
-	return status, found
+	status, _, sampled := c.SyncCQHistoricalBorrowing(name, nil, now, true)
+	return status, sampled
 }
 
 // sampleCohortAfter is sampleCQAfter for a Cohort.
@@ -61,8 +59,8 @@ func sampleCohortAfter(c *Cache, name kueue.CohortReference, elapsed time.Durati
 	now := time.Now()
 	c.initHistoricalBorrowingLastSampleLocked()
 	c.hb.lastSample[historicalSeededKey("cohort", string(name))] = now.Add(-elapsed)
-	status, _, found := c.SyncCohortHistoricalBorrowing(name, nil, now, true)
-	return status, found
+	status, _, sampled := c.SyncCohortHistoricalBorrowing(name, nil, now, true)
+	return status, sampled
 }
 
 // loadCQ loads a persisted status into the CQ as a non-leader replica does.
@@ -138,7 +136,7 @@ type cqSpec struct {
 // the builders below differ only in their cohort/CQ parameters.
 func newSingleFlavorCache(t *testing.T, cfg *configapi.HistoricalBorrowingConfig, cohortNominal string, cqs ...cqSpec) *Cache {
 	t.Helper()
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.HistoricalBorrowingFairSharing, true)
+	features.SetFeatureGateDuringTest(t, features.HistoricalBorrowingFairSharing, true)
 
 	ctx, log := utiltesting.ContextWithLog(t)
 	cohort := utiltestingapi.MakeCohort("cohort").
@@ -194,7 +192,7 @@ var hbGPUFR = resources.FlavorResource{Flavor: "default", Resource: hbGPU}
 // accounted in whole units, unlike milliCPU.
 func newGPUCache(t *testing.T, cfg *configapi.HistoricalBorrowingConfig) *Cache {
 	t.Helper()
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.HistoricalBorrowingFairSharing, true)
+	features.SetFeatureGateDuringTest(t, features.HistoricalBorrowingFairSharing, true)
 
 	ctx, log := utiltesting.ContextWithLog(t)
 	gpuQuotas := func(nominal string) kueue.FlavorQuotas {
@@ -216,7 +214,7 @@ func newGPUCache(t *testing.T, cfg *configapi.HistoricalBorrowingConfig) *Cache 
 // flavors (f1, f2), used to exercise per-resource aggregation.
 func newTwoFlavorCache(t *testing.T) *Cache {
 	t.Helper()
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.HistoricalBorrowingFairSharing, true)
+	features.SetFeatureGateDuringTest(t, features.HistoricalBorrowingFairSharing, true)
 
 	ctx, log := utiltesting.ContextWithLog(t)
 	cq := utiltestingapi.MakeClusterQueue("cq").

@@ -19,9 +19,6 @@ package scheduler
 import (
 	"testing"
 
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
-	featuregatetesting "k8s.io/component-base/featuregate/testing"
-
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/resources"
@@ -66,7 +63,7 @@ func TestHistoricalBorrowingPenalisesRememberedBorrower(t *testing.T) {
 		},
 		"cohort vs idle sibling": {
 			setup: func(t *testing.T) (DRS, DRS) {
-				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.HistoricalBorrowingFairSharing, true)
+				features.SetFeatureGateDuringTest(t, features.HistoricalBorrowingFairSharing, true)
 
 				root := utiltestingapi.MakeCohort("root").
 					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource("cpu", "100").Obj()).

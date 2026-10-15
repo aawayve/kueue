@@ -22,8 +22,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
-	featuregatetesting "k8s.io/component-base/featuregate/testing"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -284,7 +282,7 @@ func TestHistoricalBorrowingRestoreRoundTrip(t *testing.T) {
 	cache := newTwoFlavorCache(t)
 	loadCQ(cache, "cq", cpuHistoryStatus(5000))
 
-	persisted := historicalBorrowingStatus(cache.hm.ClusterQueue("cq"), time.Now())
+	persisted := historicalBorrowingStatus(&cache.hm.ClusterQueue("cq").resourceNode, time.Now())
 	if persisted == nil {
 		t.Fatal("expected persisted status, got nil")
 	}
@@ -297,7 +295,7 @@ func TestHistoricalBorrowingRestoreRoundTrip(t *testing.T) {
 // the strategy when fairSharing selects HistoricalBorrowing and supplies its
 // config; every other case must yield an inactive (no-op) cache.
 func TestHistoricalBorrowingOption(t *testing.T) {
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.HistoricalBorrowingFairSharing, true)
+	features.SetFeatureGateDuringTest(t, features.HistoricalBorrowingFairSharing, true)
 
 	cases := map[string]struct {
 		fs         *configapi.FairSharing
@@ -356,7 +354,7 @@ func TestHistoricalBorrowingSyncNoOp(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.HistoricalBorrowingFairSharing, tc.gateEnabled)
+			features.SetFeatureGateDuringTest(t, features.HistoricalBorrowingFairSharing, tc.gateEnabled)
 			cache := New(utiltesting.NewFakeClient(), WithFairSharing(true), WithHistoricalBorrowing(historicalBorrowingCfg()))
 			if err := cache.AddOrUpdateCohort(singleFlavorCohort()); err != nil {
 				t.Fatalf("AddOrUpdateCohort: %v", err)
