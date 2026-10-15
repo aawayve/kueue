@@ -698,4 +698,32 @@ var _ = ginkgo.Describe("Scheduler Historical Borrowing Fair Sharing", ginkgo.La
 		}, behavioral.LongConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
 		expectPending("b", 1)
 	})
+
+	ginkgo.It("retries a pending preemptor once history allows preemption", func() {
+		// With k=2, LessThanOrEqualToFinalShare passes once a's remembered
+		// borrowing reaches 0.5 cpu (1000 <= 2*1000*hA), about one half-life
+		// after a starts borrowing. b is evaluated before that and parked as
+		// inadmissible; nothing but the history change can make it retry.
+		startHB(hbFairSharing(time.Second, 4*time.Second, 2))
+		createFlavor()
+
+		preemption := kueue.ClusterQueuePreemption{
+			ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+			WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+		}
+		cqA := createQueue(cpuQueue("a", "all", "0").Preemption(preemption).Obj())
+		createQueue(cpuQueue("b", "all", "0").Preemption(preemption).Obj())
+		createQueue(cpuQueue("lender", "all", "1").Obj())
+
+		ginkgo.By("a borrows the lendable cpu, then b asks for the same amount")
+		createWorkloads("a", 1, "1")
+		expectReserving("a", 1)
+		createWorkloads("b", 1, "1")
+		expectPending("b", 1)
+
+		ginkgo.By("b preempts a once a's history is large enough")
+		behavioral.ExpectPreemptedWorkloadsTotalMetric("b", "InCohortFairSharing", 1)
+		integration.FinishEvictionOfWorkloadsInCQ(ctx, k8sClient, cqA, 1)
+		expectReserving("b", 1)
+	})
 })
