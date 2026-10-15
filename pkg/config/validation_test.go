@@ -18,7 +18,6 @@ package config
 
 import (
 	"fmt"
-	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -1545,7 +1544,7 @@ func TestValidate(t *testing.T) {
 					HistoricalBorrowing: &configapi.HistoricalBorrowingConfig{
 						BorrowingHalfLifeTime:     metav1.Duration{Duration: time.Hour},
 						BorrowingSamplingInterval: metav1.Duration{Duration: time.Minute},
-						BorrowingHistoryWeight:    new(0.0),
+						BorrowingHistoryWeight:    new(resource.MustParse("0")),
 					},
 				},
 			},
@@ -1560,7 +1559,7 @@ func TestValidate(t *testing.T) {
 					HistoricalBorrowing: &configapi.HistoricalBorrowingConfig{
 						BorrowingHalfLifeTime:     metav1.Duration{Duration: time.Hour},
 						BorrowingSamplingInterval: metav1.Duration{Duration: time.Minute},
-						BorrowingHistoryWeight:    new(-1.0),
+						BorrowingHistoryWeight:    new(resource.MustParse("-1")),
 					},
 				},
 			},
@@ -1571,7 +1570,7 @@ func TestValidate(t *testing.T) {
 				},
 			},
 		},
-		"historical borrowing rejects NaN borrowingHistoryWeight": {
+		"historical borrowing rejects borrowingHistoryWeight over 10": {
 			featureGates: map[featuregate.Feature]bool{features.HistoricalBorrowingFairSharing: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
@@ -1581,28 +1580,7 @@ func TestValidate(t *testing.T) {
 					HistoricalBorrowing: &configapi.HistoricalBorrowingConfig{
 						BorrowingHalfLifeTime:     metav1.Duration{Duration: time.Hour},
 						BorrowingSamplingInterval: metav1.Duration{Duration: time.Minute},
-						BorrowingHistoryWeight:    new(math.NaN()),
-					},
-				},
-			},
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:  field.ErrorTypeInvalid,
-					Field: "fairSharing.historicalBorrowing.borrowingHistoryWeight",
-				},
-			},
-		},
-		"historical borrowing rejects infinite borrowingHistoryWeight": {
-			featureGates: map[featuregate.Feature]bool{features.HistoricalBorrowingFairSharing: true},
-			cfg: &configapi.Configuration{
-				Integrations: defaultIntegrations,
-				FairSharing: &configapi.FairSharing{
-					PreemptionStrategies: []configapi.PreemptionStrategy{configapi.LessThanInitialShare},
-					Strategy:             configapi.DRSStrategyHistoricalBorrowing,
-					HistoricalBorrowing: &configapi.HistoricalBorrowingConfig{
-						BorrowingHalfLifeTime:     metav1.Duration{Duration: time.Hour},
-						BorrowingSamplingInterval: metav1.Duration{Duration: time.Minute},
-						BorrowingHistoryWeight:    new(math.Inf(1)),
+						BorrowingHistoryWeight:    new(resource.MustParse("10.1")),
 					},
 				},
 			},

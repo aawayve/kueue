@@ -482,8 +482,8 @@ func (in *HistoricalBorrowingConfig) DeepCopyInto(out *HistoricalBorrowingConfig
 	out.BorrowingSamplingInterval = in.BorrowingSamplingInterval
 	if in.BorrowingHistoryWeight != nil {
 		in, out := &in.BorrowingHistoryWeight, &out.BorrowingHistoryWeight
-		*out = new(float64)
-		**out = **in
+		x := (*in).DeepCopy()
+		*out = &x
 	}
 }
 

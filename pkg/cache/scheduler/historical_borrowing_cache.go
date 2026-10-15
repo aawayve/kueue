@@ -95,7 +95,7 @@ func (c *Cache) borrowingHistoryWeight() float64 {
 		return 0
 	}
 	if c.hb.cfg.BorrowingHistoryWeight != nil {
-		return *c.hb.cfg.BorrowingHistoryWeight
+		return c.hb.cfg.BorrowingHistoryWeight.AsApproximateFloat64()
 	}
 	return defaultBorrowingHistoryWeight
 }

@@ -17,10 +17,12 @@ limitations under the License.
 package scheduler
 
 import (
+	"strconv"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
@@ -84,7 +86,7 @@ func historicalBorrowingCfg() *configapi.HistoricalBorrowingConfig {
 // (BorrowingHistoryWeight).
 func historicalBorrowingCfgK(k float64) *configapi.HistoricalBorrowingConfig {
 	cfg := historicalBorrowingCfg()
-	cfg.BorrowingHistoryWeight = &k
+	cfg.BorrowingHistoryWeight = new(resource.MustParse(strconv.FormatFloat(k, 'f', -1, 64)))
 	return cfg
 }
 

@@ -38,13 +38,13 @@ import (
 // hbFairSharing builds a HistoricalBorrowing FairSharing config. An optional k
 // (BorrowingHistoryWeight) may be passed; when omitted it is left unset and
 // defaults to 1, matching the production default.
-func hbFairSharing(samplingInterval, halfLife time.Duration, k ...float64) *config.FairSharing {
+func hbFairSharing(samplingInterval, halfLife time.Duration, k ...string) *config.FairSharing {
 	hb := &config.HistoricalBorrowingConfig{
 		BorrowingSamplingInterval: metav1.Duration{Duration: samplingInterval},
 		BorrowingHalfLifeTime:     metav1.Duration{Duration: halfLife},
 	}
 	if len(k) > 0 {
-		hb.BorrowingHistoryWeight = &k[0]
+		hb.BorrowingHistoryWeight = new(resource.MustParse(k[0]))
 	}
 	return &config.FairSharing{
 		PreemptionStrategies: []config.PreemptionStrategy{
@@ -360,7 +360,7 @@ var _ = ginkgo.Describe("Scheduler Historical Borrowing Fair Sharing", ginkgo.La
 		// k=0 disables the historical contribution to the DRS score, validating
 		// the new knob end to end (config -> cache -> snapshot). Contrast with the
 		// k>0 spec above, where the remembered borrower a ranks behind b.
-		startHB(hbFairSharing(time.Second, time.Hour, 0))
+		startHB(hbFairSharing(time.Second, time.Hour, "0"))
 		createFlavor()
 
 		cqA := createQueue(cpuQueue("a", "all", "1").Obj())
@@ -368,7 +368,7 @@ var _ = ginkgo.Describe("Scheduler Historical Borrowing Fair Sharing", ginkgo.La
 		lender := createQueue(cpuQueue("lender", "all", "4").Obj())
 
 		ginkgo.By("Seeding a with remembered borrowing and restarting the manager")
-		seedAndRestart(cqA, "5", hbFairSharing(time.Second, time.Hour, 0))
+		seedAndRestart(cqA, "5", hbFairSharing(time.Second, time.Hour, "0"))
 
 		ginkgo.By("Queueing equal demand on a and b while lender holds all capacity")
 		queueBehindLender(lender, "b", "a")
@@ -675,7 +675,7 @@ var _ = ginkgo.Describe("Scheduler Historical Borrowing Fair Sharing", ginkgo.La
 		// borrowing reaches 0.5 cpu (1000 <= 2*1000*hA), about one half-life
 		// after a starts borrowing. b is evaluated before that and parked as
 		// inadmissible; nothing but the history change can make it retry.
-		startHB(hbFairSharing(time.Second, 4*time.Second, 2))
+		startHB(hbFairSharing(time.Second, 4*time.Second, "2"))
 		createFlavor()
 
 		preemption := kueue.ClusterQueuePreemption{

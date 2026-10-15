@@ -17,7 +17,6 @@ limitations under the License.
 package config
 
 import (
-	"math"
 	"time"
 
 	"k8s.io/apimachinery/pkg/util/validation/field"
@@ -59,9 +58,9 @@ func validateFairSharingStrategy(fs *configapi.FairSharing) field.ErrorList {
 				allErrs = append(allErrs, field.Invalid(fsHistoricalBorrowingPath.Child("borrowingSamplingInterval"),
 					hb.BorrowingSamplingInterval.String(), "must be at least 1s"))
 			}
-			if k := hb.BorrowingHistoryWeight; k != nil && (*k < 0 || math.IsNaN(*k) || math.IsInf(*k, 0)) {
+			if k := hb.BorrowingHistoryWeight; k != nil && (k.CmpInt64(0) < 0 || k.CmpInt64(10) > 0) {
 				allErrs = append(allErrs, field.Invalid(fsHistoricalBorrowingPath.Child("borrowingHistoryWeight"),
-					*k, "must be a finite number greater than or equal to zero"))
+					k.String(), "must be in the range [0, 10]"))
 			}
 		}
 	default:

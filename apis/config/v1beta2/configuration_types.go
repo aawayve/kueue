@@ -21,6 +21,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	configv1alpha1 "k8s.io/component-base/config/v1alpha1"
@@ -892,20 +893,23 @@ type HistoricalBorrowingConfig struct {
 	BorrowingSamplingInterval metav1.Duration `json:"borrowingSamplingInterval"`
 
 	// borrowingHistoryWeight (k) controls how strongly past borrowing influences
-	// the dominant resource share relative to instantaneous borrowing. The
-	// effective borrowing used for the DRS score is
-	// currentBorrowing + borrowingHistoryWeight*decayedBorrowing.
-	// A higher value makes a ClusterQueue that borrowed recently yield harder to
-	// others, so light or new borrowers catch up faster; 0 disables the
-	// historical contribution entirely (equivalent to the Borrowing strategy).
-	// For example, take a CQ that has stopped borrowing but whose decayed
-	// borrowing average is still H: k=1 scores it as if it were borrowing H now,
-	// k=4 as if 4*H, and k=9 as if 9*H. So at equal current borrowing, raising k
-	// deprioritizes a past borrower more strongly (k=9 ~9x the residual penalty
-	// of k=1) and lets others catch up proportionally faster.
-	// Must be greater than or equal to zero. Defaults to 1.
+	// the dominant resource share (DRS) relative to current borrowing:
+	// `effectiveBorrowing = currentBorrowing + k * decayedBorrowing`.
+	// When an idle ClusterQueue (decayed borrowing 0) contends with an
+	// equal-weight ClusterQueue whose decayed borrowing is `H`, the idle queue
+	// can borrow `k * H` more before their DRS scores equalize.
+	// Sample values:
+	// - `0`: disables the historical penalty (equivalent to the `Borrowing` strategy).
+	// - `0.5`: gentle catch-up; each unit of decayed borrowing counts as half a
+	//   unit of current borrowing.
+	// - `1` (default): 1-for-1 catch-up; each unit of decayed borrowing counts the
+	//   same as 1 unit of current borrowing.
+	// - `2` to `10`: aggressive catch-up; past borrowers yield `k * H` of borrowable
+	//   capacity so light or new borrowers catch up faster.
+	//
+	// Must be in the range [0, 10]. Defaults to 1.
 	// +optional
-	BorrowingHistoryWeight *float64 `json:"borrowingHistoryWeight,omitempty"`
+	BorrowingHistoryWeight *resource.Quantity `json:"borrowingHistoryWeight,omitempty"`
 }
 
 type AdmissionFairSharing struct {

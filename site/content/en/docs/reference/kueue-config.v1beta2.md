@@ -1009,22 +1009,26 @@ Defaults to 5min. Must be at least 1s.</p>
 </td>
 </tr>
 <tr><td><code>borrowingHistoryWeight</code><br/>
-<code>float64</code>
+<a href="https://pkg.go.dev/k8s.io/apimachinery/pkg/api/resource#Quantity"><code>k8s.io/apimachinery/pkg/api/resource.Quantity</code></a>
 </td>
 <td>
    <p>borrowingHistoryWeight (k) controls how strongly past borrowing influences
-the dominant resource share relative to instantaneous borrowing. The
-effective borrowing used for the DRS score is
-currentBorrowing + borrowingHistoryWeight<em>decayedBorrowing.
-A higher value makes a ClusterQueue that borrowed recently yield harder to
-others, so light or new borrowers catch up faster; 0 disables the
-historical contribution entirely (equivalent to the Borrowing strategy).
-For example, take a CQ that has stopped borrowing but whose decayed
-borrowing average is still H: k=1 scores it as if it were borrowing H now,
-k=4 as if 4</em>H, and k=9 as if 9*H. So at equal current borrowing, raising k
-deprioritizes a past borrower more strongly (k=9 ~9x the residual penalty
-of k=1) and lets others catch up proportionally faster.
-Must be greater than or equal to zero. Defaults to 1.</p>
+the dominant resource share (DRS) relative to current borrowing:
+<code>effectiveBorrowing = currentBorrowing + k * decayedBorrowing</code>.
+When an idle ClusterQueue (decayed borrowing 0) contends with an
+equal-weight ClusterQueue whose decayed borrowing is <code>H</code>, the idle queue
+can borrow <code>k * H</code> more before their DRS scores equalize.
+Sample values:</p>
+<ul>
+<li><code>0</code>: disables the historical penalty (equivalent to the <code>Borrowing</code> strategy).</li>
+<li><code>0.5</code>: gentle catch-up; each unit of decayed borrowing counts as half a
+unit of current borrowing.</li>
+<li><code>1</code> (default): 1-for-1 catch-up; each unit of decayed borrowing counts the
+same as 1 unit of current borrowing.</li>
+<li><code>2</code> to <code>10</code>: aggressive catch-up; past borrowers yield <code>k * H</code> of borrowable
+capacity so light or new borrowers catch up faster.</li>
+</ul>
+<p>Must be in the range [0, 10]. Defaults to 1.</p>
 </td>
 </tr>
 </tbody>

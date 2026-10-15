@@ -23,6 +23,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	configv1alpha1 "k8s.io/component-base/config/v1alpha1"
 	"k8s.io/utils/ptr"
@@ -158,7 +159,7 @@ func SetDefaults_Configuration(cfg *Configuration) {
 	if fs := cfg.FairSharing; fs != nil && fs.HistoricalBorrowing != nil {
 		hb := fs.HistoricalBorrowing
 		hb.BorrowingSamplingInterval.Duration = cmp.Or(hb.BorrowingSamplingInterval.Duration, 5*time.Minute)
-		hb.BorrowingHistoryWeight = cmp.Or(hb.BorrowingHistoryWeight, new(1.0))
+		hb.BorrowingHistoryWeight = cmp.Or(hb.BorrowingHistoryWeight, new(resource.MustParse("1")))
 	}
 	cfg.VisibilityServer = cmp.Or(cfg.VisibilityServer, &VisibilityServerConfiguration{})
 	cfg.VisibilityServer.BindPort = cmp.Or(cfg.VisibilityServer.BindPort, new(int32(DefaultVisibilityBindPort)))
