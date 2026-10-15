@@ -21,6 +21,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/clock"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -38,6 +39,9 @@ type historicalBorrowingState struct {
 	// cfg is set only when fairSharing.strategy is HistoricalBorrowing, so a
 	// non-nil value means the strategy is selected.
 	cfg *config.HistoricalBorrowingConfig
+	// clock supplies the current time when loading a newly added node; defaults
+	// to clock.RealClock{} when unset.
+	clock clock.Clock
 	// lastSample holds, per loaded ClusterQueue/Cohort, the time of its last EMA
 	// sample (or of the persisted status it was loaded from). A present key
 	// means the node was loaded. Sampling is timed from this in-memory clock
@@ -52,6 +56,9 @@ type historicalBorrowingState struct {
 func WithHistoricalBorrowing(cfg *config.HistoricalBorrowingConfig) Option {
 	return func(c *Cache) {
 		c.hb.cfg = cfg
+		if c.hb.clock == nil {
+			c.hb.clock = clock.RealClock{}
+		}
 	}
 }
 
@@ -150,7 +157,7 @@ func (c *Cache) loadHistoricalBorrowingOnAddLocked(key string, node hierarchical
 		status = fs.HistoricalBorrowingStatus
 	}
 	c.ensureHistoricalBorrowingNodeLocked(rn)
-	c.loadIfNewerLocked(key, node, status, time.Now().Truncate(time.Second))
+	c.loadIfNewerLocked(key, node, status, c.hb.clock.Now().Truncate(time.Second))
 }
 
 // forgetCohortHistoricalBorrowingLocked drops a deleted Cohort's history. A

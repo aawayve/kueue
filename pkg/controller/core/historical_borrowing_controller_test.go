@@ -106,13 +106,15 @@ func electedChan() <-chan struct{} {
 	return ch
 }
 
-// cpuFlavorQuotas builds one FlavorQuotas per flavor, each with the given
-// nominal cpu.
+// cpuFlavorQuotas builds one FlavorQuotas per flavor (defaulting to "default"),
+// each with the given nominal cpu.
 func cpuFlavorQuotas(nominal string, flavors ...string) []kueue.FlavorQuotas {
+	if len(flavors) == 0 {
+		flavors = []string{"default"}
+	}
 	fqs := make([]kueue.FlavorQuotas, 0, len(flavors))
 	for _, f := range flavors {
-		fqs = append(fqs, *utiltestingapi.MakeFlavorQuotas(f).
-			ResourceQuotaWrapper("cpu").NominalQuota(nominal).Append().Obj())
+		fqs = append(fqs, *utiltestingapi.MakeFlavorQuotas(f).Resource(corev1.ResourceCPU, nominal).Obj())
 	}
 	return fqs
 }
@@ -122,15 +124,9 @@ func cohortWithCPU(nominal string, flavors ...string) *kueue.Cohort {
 	return utiltestingapi.MakeCohort("cohort").ResourceGroup(cpuFlavorQuotas(nominal, flavors...)...).Obj()
 }
 
-func defaultHBCohort() *kueue.Cohort { return cohortWithCPU("20", "default") }
-
 // cqWithCPU builds a CQ in cohort "cohort" providing nominal cpu on each flavor.
 func cqWithCPU(name, nominal string, flavors ...string) *utiltestingapi.ClusterQueueWrapper {
 	return utiltestingapi.MakeClusterQueue(name).ResourceGroup(cpuFlavorQuotas(nominal, flavors...)...).Cohort("cohort")
-}
-
-func makeCQWithCohort(name string) *utiltestingapi.ClusterQueueWrapper {
-	return cqWithCPU(name, "10", "default")
 }
 
 func reconcileCQ(t *testing.T, r *historicalBorrowingReconciler[*kueue.ClusterQueue], cq *kueue.ClusterQueue) reconcile.Result {
@@ -156,178 +152,165 @@ func getCQHistorical(t *testing.T, cl client.Client, name string) *kueue.Histori
 	return got.Status.FairSharing.HistoricalBorrowingStatus
 }
 
-func TestHBControllerInactiveNoOp(t *testing.T) {
-	now := time.Now().Truncate(time.Second)
-	clk := testingclock.NewFakeClock(now)
-	cq := makeCQWithCohort("cq").Obj()
-	r, cl := newHBCQFixture(t, clk, defaultHBCohort(), cq, false)
-
-	res := reconcileCQ(t, r, cq)
-	if res != (reconcile.Result{}) {
-		t.Fatalf("expected empty result when inactive, got %+v", res)
-	}
-	if hb := getCQHistorical(t, cl, "cq"); hb != nil {
-		t.Fatalf("expected no status write when inactive, got %v", hb)
-	}
-}
-
-func TestHBControllerNotFound(t *testing.T) {
-	now := time.Now().Truncate(time.Second)
-	clk := testingclock.NewFakeClock(now)
-	cq := makeCQWithCohort("cq").Obj()
-	r, _ := newHBCQFixture(t, clk, defaultHBCohort(), cq, true)
-
-	ctx, _ := utiltesting.ContextWithLog(t)
-	res, err := r.Reconcile(ctx, reconcile.Request{Name: "absent"})
-	if err != nil {
-		t.Fatalf("expected no error for missing object, got %v", err)
-	}
-	if res != (reconcile.Result{}) {
-		t.Fatalf("expected empty result for missing object, got %+v", res)
-	}
-}
-
-func TestHBControllerRequeueBeforeInterval(t *testing.T) {
-	now := time.Now().Truncate(time.Second)
-	clk := testingclock.NewFakeClock(now)
-	cq := makeCQWithCohort("cq").Obj()
-	cq.Status.FairSharing = hbStatus("5", now.Add(-30*time.Second))
-	r, cl := newHBCQFixture(t, clk, defaultHBCohort(), cq, true)
-
-	res := reconcileCQ(t, r, cq)
-	if res.RequeueAfter != hbInterval-30*time.Second {
-		t.Fatalf("expected requeue after %v, got %v", hbInterval-30*time.Second, res.RequeueAfter)
-	}
-	// No new sample taken: persisted LastUpdate is unchanged.
-	if hb := getCQHistorical(t, cl, "cq"); hb == nil || !hb.LastUpdate.Equal(&metav1.Time{Time: now.Add(-30 * time.Second)}) {
-		t.Fatalf("expected status unchanged before interval, got %v", hb)
-	}
-}
-
-// TestHBControllerSamplesAndPersists covers the save path: a seeded 5-core
-// history is sampled, decayed by the elapsed time, and persisted. With one
-// interval elapsed it barely decays; with a full half-life of downtime (the
-// restart case) it halves.
-func TestHBControllerSamplesAndPersists(t *testing.T) {
+// TestHBControllerReconcile covers the single-reconcile outcomes: inactive
+// cache, missing object, early requeue, sampling + persistence (including
+// multi-flavor round-trip, downtime decay, sub-second clock truncation, and
+// clearing fully-decayed status), uncached node after restart, and future
+// LastUpdate clamping.
+func TestHBControllerReconcile(t *testing.T) {
 	cases := map[string]struct {
-		elapsed             time.Duration
-		wantLoMilli, wantHi int64
+		active        bool
+		uncached      bool
+		reqName       string
+		flavors       []string
+		initialCPU    string
+		elapsed       time.Duration
+		clockOffset   time.Duration
+		wantResult    reconcile.Result
+		wantNilStatus bool
+		wantLoMilli   int64
+		wantHiMilli   int64
+		wantUnchanged bool
 	}{
-		"one interval barely decays": {elapsed: hbInterval, wantLoMilli: 4901, wantHi: 5000},
-		"half-life downtime halves":  {elapsed: hbHalfLife, wantLoMilli: 2500, wantHi: 2500},
+		"inactive strategy is a no-op": {
+			active:        false,
+			wantResult:    reconcile.Result{},
+			wantNilStatus: true,
+		},
+		"missing object returns empty result": {
+			active:        true,
+			reqName:       "absent",
+			wantResult:    reconcile.Result{},
+			wantNilStatus: true,
+		},
+		"before interval requeues for remaining wait": {
+			active:        true,
+			initialCPU:    "5",
+			elapsed:       30 * time.Second,
+			wantResult:    reconcile.Result{RequeueAfter: hbInterval - 30*time.Second},
+			wantUnchanged: true,
+		},
+		"one interval barely decays": {
+			active:      true,
+			initialCPU:  "5",
+			elapsed:     hbInterval,
+			wantResult:  reconcile.Result{RequeueAfter: hbInterval},
+			wantLoMilli: 4901,
+			wantHiMilli: 5000,
+		},
+		"half-life downtime halves": {
+			active:      true,
+			initialCPU:  "5",
+			elapsed:     hbHalfLife,
+			wantResult:  reconcile.Result{RequeueAfter: hbInterval},
+			wantLoMilli: 2500,
+			wantHiMilli: 2500,
+		},
+		"sub-second clock is truncated to whole seconds": {
+			active:      true,
+			initialCPU:  "5",
+			elapsed:     hbHalfLife,
+			clockOffset: 500 * time.Millisecond,
+			wantResult:  reconcile.Result{RequeueAfter: hbInterval},
+			wantLoMilli: 2500,
+			wantHiMilli: 2500,
+		},
+		"multi-flavor round-trip stays per-resource": {
+			active:      true,
+			flavors:     []string{"f1", "f2"},
+			initialCPU:  "5",
+			elapsed:     hbInterval,
+			wantResult:  reconcile.Result{RequeueAfter: hbInterval},
+			wantLoMilli: 4901,
+			wantHiMilli: 5000,
+		},
+		"fully decayed status is cleared": {
+			active:        true,
+			initialCPU:    "1u",
+			elapsed:       hbHalfLife,
+			wantResult:    reconcile.Result{RequeueAfter: hbInterval},
+			wantNilStatus: true,
+		},
+		"node not in cache preserves persisted status": {
+			active:        true,
+			uncached:      true,
+			initialCPU:    "5",
+			elapsed:       hbInterval,
+			wantResult:    reconcile.Result{RequeueAfter: hbInterval},
+			wantUnchanged: true,
+		},
+		"future LastUpdate is clamped and unchanged": {
+			active:        true,
+			initialCPU:    "5",
+			elapsed:       -time.Hour,
+			wantResult:    reconcile.Result{RequeueAfter: hbInterval},
+			wantUnchanged: true,
+		},
 	}
+
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			now := time.Now().Truncate(time.Second)
-			clk := testingclock.NewFakeClock(now)
-			cq := makeCQWithCohort("cq").Obj()
-			cq.Status.FairSharing = hbStatus("5", now.Add(-tc.elapsed))
-			r, cl := newHBCQFixture(t, clk, defaultHBCohort(), cq, true)
-
-			res := reconcileCQ(t, r, cq)
-			if res.RequeueAfter != hbInterval {
-				t.Fatalf("expected requeue after %v, got %v", hbInterval, res.RequeueAfter)
+			clk := testingclock.NewFakeClock(now.Add(tc.clockOffset))
+			cq := cqWithCPU("cq", "10", tc.flavors...).Obj()
+			lastUpdate := now.Add(-tc.elapsed)
+			if tc.initialCPU != "" {
+				cq.Status.FairSharing = hbStatus(tc.initialCPU, lastUpdate)
 			}
+
+			var (
+				r  *historicalBorrowingReconciler[*kueue.ClusterQueue]
+				cl client.Client
+			)
+			if tc.uncached {
+				cl = utiltesting.NewClientBuilder().WithObjects(cq).WithStatusSubresource(cq).Build()
+				features.SetFeatureGateDuringTest(t, features.HistoricalBorrowingFairSharing, true)
+				cache := schdcache.New(cl, schdcache.WithFairSharing(true), schdcache.WithHistoricalBorrowing(hbControllerCfg()))
+				r = newHistoricalBorrowingCQReconciler(cl, cache, hbControllerCfg(), electedChan())
+				r.clock = clk
+			} else {
+				r, cl = newHBCQFixture(t, clk, cohortWithCPU("20", tc.flavors...), cq, tc.active)
+			}
+
+			reqName := tc.reqName
+			if reqName == "" {
+				reqName = cq.Name
+			}
+			ctx, _ := utiltesting.ContextWithLog(t)
+			res, err := r.Reconcile(ctx, reconcile.Request{Name: reqName})
+			if err != nil {
+				t.Fatalf("Reconcile: %v", err)
+			}
+			if res != tc.wantResult {
+				t.Fatalf("Reconcile result = %+v, want %+v", res, tc.wantResult)
+			}
+
 			hb := getCQHistorical(t, cl, "cq")
+			if tc.wantNilStatus {
+				if hb != nil {
+					t.Fatalf("expected nil status, got %v", hb)
+				}
+				return
+			}
 			if hb == nil {
 				t.Fatal("expected persisted historical borrowing status")
 			}
-			if milli := hb.BorrowedResources.Cpu().MilliValue(); milli < tc.wantLoMilli || milli > tc.wantHi {
-				t.Fatalf("persisted cpu = %dm, want [%d,%d]", milli, tc.wantLoMilli, tc.wantHi)
+			if tc.wantUnchanged {
+				if !hb.LastUpdate.Equal(&metav1.Time{Time: lastUpdate}) {
+					t.Fatalf("LastUpdate = %v, want unchanged %v", hb.LastUpdate, lastUpdate)
+				}
+				return
+			}
+			if !hb.LastUpdate.Equal(&metav1.Time{Time: now}) {
+				t.Fatalf("LastUpdate = %v, want %v", hb.LastUpdate, now)
+			}
+			if len(hb.BorrowedResources) != 1 {
+				t.Fatalf("expected single per-resource entry, got %v", hb.BorrowedResources)
+			}
+			if milli := hb.BorrowedResources.Cpu().MilliValue(); milli < tc.wantLoMilli || milli > tc.wantHiMilli {
+				t.Fatalf("persisted cpu = %dm, want [%d,%d]", milli, tc.wantLoMilli, tc.wantHiMilli)
 			}
 		})
-	}
-}
-
-func TestHBControllerRoundTrip(t *testing.T) {
-	now := time.Now().Truncate(time.Second)
-	clk := testingclock.NewFakeClock(now)
-	// CQ provides cpu on two flavors; persistence must stay per-resource (no
-	// fan-out/amplification across flavors).
-	cq := cqWithCPU("cq", "10", "f1", "f2").Obj()
-	cq.Status.FairSharing = hbStatus("5", now.Add(-hbInterval))
-	r, cl := newHBCQFixture(t, clk, cohortWithCPU("20", "f1", "f2"), cq, true)
-
-	reconcileCQ(t, r, cq)
-
-	hb := getCQHistorical(t, cl, "cq")
-	if hb == nil || len(hb.BorrowedResources) != 1 {
-		t.Fatalf("expected single per-resource entry, got %v", hb)
-	}
-	if milli := hb.BorrowedResources.Cpu().MilliValue(); milli <= 4900 || milli > 5000 {
-		t.Fatalf("round-trip amplified or lost borrowing across flavors: got %dm, want ~5000m", milli)
-	}
-}
-
-// TestHBControllerClearsDecayedStatus verifies that once the in-memory EMA has
-// decayed to empty (no current borrowing, a full half-life elapsed from a tiny
-// seed), the persisted status is cleared rather than left stale. Otherwise the
-// stale value would be resurrected by seeding on restart.
-func TestHBControllerClearsDecayedStatus(t *testing.T) {
-	now := time.Now().Truncate(time.Second)
-	clk := testingclock.NewFakeClock(now)
-	cq := makeCQWithCohort("cq").Obj()
-	// Seed a tiny historical value with no current borrowing; a single sample
-	// after one half-life drops it below the epsilon and deletes it.
-	cq.Status.FairSharing = hbStatus("1u", now.Add(-hbHalfLife))
-	r, cl := newHBCQFixture(t, clk, defaultHBCohort(), cq, true)
-
-	res := reconcileCQ(t, r, cq)
-	if res.RequeueAfter != hbInterval {
-		t.Fatalf("expected requeue after %v, got %v", hbInterval, res.RequeueAfter)
-	}
-	if hb := getCQHistorical(t, cl, "cq"); hb != nil {
-		t.Fatalf("expected decayed status to be cleared, got %v", hb)
-	}
-}
-
-// TestHBControllerNodeNotInCacheKeepsStatus is a regression test for the restart
-// race: the ClusterQueue exists in the API with a persisted EMA and a full
-// interval has elapsed, but it is not yet in the scheduler cache. The reconcile
-// must requeue without wiping the persisted status (seeding restores it once the
-// node is cached), rather than mistaking the missing node for a decayed value.
-func TestHBControllerNodeNotInCacheKeepsStatus(t *testing.T) {
-	now := time.Now().Truncate(time.Second)
-	clk := testingclock.NewFakeClock(now)
-	cq := makeCQWithCohort("cq").Obj()
-	cq.Status.FairSharing = hbStatus("5", now.Add(-hbInterval))
-
-	cl := utiltesting.NewClientBuilder().WithObjects(cq).WithStatusSubresource(cq).Build()
-	features.SetFeatureGateDuringTest(t, features.HistoricalBorrowingFairSharing, true)
-	cache := schdcache.New(cl, schdcache.WithFairSharing(true), schdcache.WithHistoricalBorrowing(hbControllerCfg()))
-	// Intentionally do NOT add the CQ to the cache, simulating the window after a
-	// restart before the ClusterQueue reconciler has populated it.
-	r := newHistoricalBorrowingCQReconciler(cl, cache, hbControllerCfg(), electedChan())
-	r.clock = clk
-
-	res := reconcileCQ(t, r, cq)
-	if res.RequeueAfter != hbInterval {
-		t.Fatalf("expected requeue after %v, got %v", hbInterval, res.RequeueAfter)
-	}
-	hb := getCQHistorical(t, cl, "cq")
-	if hb == nil || hb.BorrowedResources.Cpu().MilliValue() != 5000 {
-		t.Fatalf("expected persisted EMA preserved (5000m) while node uncached, got %v", hb)
-	}
-}
-
-// TestHBControllerClampsNegativeElapsed verifies that a LastUpdate in the future
-// (clock skew) does not sample with a negative elapsed; the reconcile requeues
-// for a full interval and leaves the persisted value unchanged.
-func TestHBControllerClampsNegativeElapsed(t *testing.T) {
-	now := time.Now().Truncate(time.Second)
-	clk := testingclock.NewFakeClock(now)
-	cq := makeCQWithCohort("cq").Obj()
-	future := now.Add(time.Hour)
-	cq.Status.FairSharing = hbStatus("5", future)
-	r, cl := newHBCQFixture(t, clk, defaultHBCohort(), cq, true)
-
-	res := reconcileCQ(t, r, cq)
-	if res.RequeueAfter != hbInterval {
-		t.Fatalf("expected requeue after %v, got %v", hbInterval, res.RequeueAfter)
-	}
-	hb := getCQHistorical(t, cl, "cq")
-	if hb == nil || !hb.LastUpdate.Equal(&metav1.Time{Time: future}) {
-		t.Fatalf("expected unchanged status with future LastUpdate, got %v", hb)
 	}
 }
 
@@ -338,10 +321,10 @@ func TestHBControllerClampsNegativeElapsed(t *testing.T) {
 func TestHBControllerFailedWriteDoesNotRepeatDecay(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	clk := testingclock.NewFakeClock(now)
-	cq := makeCQWithCohort("cq").Obj()
+	cq := cqWithCPU("cq", "10").Obj()
 	cq.Status.FairSharing = hbStatus("5", now.Add(-hbHalfLife))
 	failures := 1
-	r, cl := newHBCQFixture(t, clk, defaultHBCohort(), cq, true, interceptor.Funcs{
+	r, cl := newHBCQFixture(t, clk, cohortWithCPU("20"), cq, true, interceptor.Funcs{
 		SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
 			if failures > 0 {
 				failures--
@@ -366,32 +349,15 @@ func TestHBControllerFailedWriteDoesNotRepeatDecay(t *testing.T) {
 	}
 }
 
-// TestHBControllerSubSecondClockAddsNoDecay verifies sampling runs on whole
-// seconds, so the persisted LastUpdate equals the in-memory sample time and a
-// sub-second clock does not stretch the elapsed time.
-func TestHBControllerSubSecondClockAddsNoDecay(t *testing.T) {
-	now := time.Now().Truncate(time.Second)
-	clk := testingclock.NewFakeClock(now.Add(500 * time.Millisecond))
-	cq := makeCQWithCohort("cq").Obj()
-	cq.Status.FairSharing = hbStatus("5", now.Add(-hbHalfLife))
-	r, cl := newHBCQFixture(t, clk, defaultHBCohort(), cq, true)
-
-	reconcileCQ(t, r, cq)
-	hb := getCQHistorical(t, cl, "cq")
-	if hb == nil || hb.BorrowedResources.Cpu().MilliValue() != 2500 || !hb.LastUpdate.Equal(&metav1.Time{Time: now}) {
-		t.Fatalf("persisted status = %v, want 2500m at %v", hb, now)
-	}
-}
-
 // TestHBControllerNonLeaderLoadsWithoutWriting verifies a non-leader replica
 // never writes, but follows newer status written by the leader, so that it
 // resumes from the leader's last write once elected.
 func TestHBControllerNonLeaderLoadsWithoutWriting(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	clk := testingclock.NewFakeClock(now)
-	cq := makeCQWithCohort("cq").Obj()
+	cq := cqWithCPU("cq", "10").Obj()
 	cq.Status.FairSharing = hbStatus("5", now.Add(-hbHalfLife))
-	r, cl := newHBCQFixture(t, clk, defaultHBCohort(), cq, true)
+	r, cl := newHBCQFixture(t, clk, cohortWithCPU("20"), cq, true)
 	elected := make(chan struct{})
 	r.elected = elected
 
@@ -424,19 +390,35 @@ func TestHBControllerNonLeaderLoadsWithoutWriting(t *testing.T) {
 func TestHBControllerStatusChangedPredicate(t *testing.T) {
 	r := newHistoricalBorrowingCQReconciler(nil, nil, hbControllerCfg(), electedChan())
 	now := time.Now()
-	base := makeCQWithCohort("cq").Obj()
+	base := cqWithCPU("cq", "10").Obj()
 	base.Status.FairSharing = hbStatus("5", now)
 
-	specOnly := base.DeepCopy()
-	specOnly.Spec.CohortName = "other"
-	specOnly.Status.FairSharing.WeightedShare = 7
-	if r.historicalStatusChanged(event.UpdateEvent{ObjectOld: base, ObjectNew: specOnly}) {
-		t.Fatal("expected unrelated changes to be filtered out")
+	cases := map[string]struct {
+		mutate func(*kueue.ClusterQueue)
+		want   bool
+	}{
+		"unrelated spec and weightedShare changes are filtered out": {
+			mutate: func(cq *kueue.ClusterQueue) {
+				cq.Spec.CohortName = "other"
+				cq.Status.FairSharing.WeightedShare = 7
+			},
+			want: false,
+		},
+		"historicalBorrowingStatus change passes": {
+			mutate: func(cq *kueue.ClusterQueue) {
+				cq.Status.FairSharing = hbStatus("4", now.Add(hbInterval))
+			},
+			want: true,
+		},
 	}
-	written := base.DeepCopy()
-	written.Status.FairSharing = hbStatus("4", now.Add(hbInterval))
-	if !r.historicalStatusChanged(event.UpdateEvent{ObjectOld: base, ObjectNew: written}) {
-		t.Fatal("expected a historical borrowing status change to pass")
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			updated := base.DeepCopy()
+			tc.mutate(updated)
+			if got := r.historicalStatusChanged(event.UpdateEvent{ObjectOld: base, ObjectNew: updated}); got != tc.want {
+				t.Fatalf("historicalStatusChanged = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -445,10 +427,10 @@ func TestHBControllerStatusChangedPredicate(t *testing.T) {
 func TestHBControllerEventBurstSamplesOnce(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	clk := testingclock.NewFakeClock(now)
-	cq := cqWithCPU("cq", "0", "default").Obj()
+	cq := cqWithCPU("cq", "0").Obj()
 	// A saved status without borrowing starts the sampling clock at now.
 	cq.Status.FairSharing = hbStatus("0", now)
-	r, cl := newHBCQFixture(t, clk, defaultHBCohort(), cq, true)
+	r, cl := newHBCQFixture(t, clk, cohortWithCPU("20"), cq, true)
 	ctx, log := utiltesting.ContextWithLog(t)
 	r.cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("default").Obj())
 	wl := utiltestingapi.MakeWorkload("wl", "ns").
@@ -485,11 +467,7 @@ func TestHBControllerEventBurstSamplesOnce(t *testing.T) {
 func TestHBControllerCohortSamplesAndPersists(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	clk := testingclock.NewFakeClock(now)
-	cohort := utiltestingapi.MakeCohort("cohort").
-		ResourceGroup(
-			*utiltestingapi.MakeFlavorQuotas("default").
-				ResourceQuotaWrapper("cpu").NominalQuota("20").Append().Obj(),
-		).Obj()
+	cohort := cohortWithCPU("20")
 	cohort.Status.FairSharing = hbStatus("5", now.Add(-hbHalfLife))
 
 	ctx, _ := utiltesting.ContextWithLog(t)

@@ -65,7 +65,30 @@ func TestHistoricalBorrowingPenalisesRememberedBorrower(t *testing.T) {
 			},
 		},
 		"cohort vs idle sibling": {
-			setup:        cohortOrderingDRS,
+			setup: func(t *testing.T) (DRS, DRS) {
+				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.HistoricalBorrowingFairSharing, true)
+
+				root := utiltestingapi.MakeCohort("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource("cpu", "100").Obj()).
+					Obj()
+				cache := New(utiltesting.NewFakeClient(), WithFairSharing(true), WithHistoricalBorrowing(historicalBorrowingCfg()))
+				if err := cache.AddOrUpdateCohort(root); err != nil {
+					t.Fatalf("AddOrUpdateCohort root: %v", err)
+				}
+				for _, name := range []kueue.CohortReference{"ca", "cb"} {
+					child := utiltestingapi.MakeCohort(name).
+						Parent("root").
+						ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource("cpu", "10").Obj()).
+						Obj()
+					if err := cache.AddOrUpdateCohort(child); err != nil {
+						t.Fatalf("AddOrUpdateCohort %s: %v", name, err)
+					}
+				}
+
+				ca := cache.hm.Cohort("ca")
+				seedCPUHistory(&ca.resourceNode, cpuCores(5))
+				return dominantResourceShare(ca, nil), dominantResourceShare(cache.hm.Cohort("cb"), nil)
+			},
 			betterIsZero: true,
 		},
 	}
@@ -82,43 +105,6 @@ func TestHistoricalBorrowingPenalisesRememberedBorrower(t *testing.T) {
 			assertRanksWorse(t, worse, better)
 		})
 	}
-}
-
-// cohortOrderingDRS builds a child cohort ("ca") with remembered borrowing and
-// an idle sibling ("cb") under a "root" cohort, returning their dominant
-// resource shares.
-func cohortOrderingDRS(t *testing.T) (DRS, DRS) {
-	t.Helper()
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.HistoricalBorrowingFairSharing, true)
-
-	root := utiltestingapi.MakeCohort("root").
-		ResourceGroup(
-			*utiltestingapi.MakeFlavorQuotas("default").
-				ResourceQuotaWrapper("cpu").NominalQuota("100").Append().
-				Obj(),
-		).
-		Obj()
-	cache := New(utiltesting.NewFakeClient(), WithFairSharing(true), WithHistoricalBorrowing(historicalBorrowingCfg()))
-	if err := cache.AddOrUpdateCohort(root); err != nil {
-		t.Fatalf("AddOrUpdateCohort root: %v", err)
-	}
-	for _, name := range []kueue.CohortReference{"ca", "cb"} {
-		child := utiltestingapi.MakeCohort(name).
-			Parent("root").
-			ResourceGroup(
-				*utiltestingapi.MakeFlavorQuotas("default").
-					ResourceQuotaWrapper("cpu").NominalQuota("10").Append().
-					Obj(),
-			).
-			Obj()
-		if err := cache.AddOrUpdateCohort(child); err != nil {
-			t.Fatalf("AddOrUpdateCohort %s: %v", name, err)
-		}
-	}
-
-	ca := cache.hm.Cohort("ca")
-	seedCPUHistory(&ca.resourceNode, cpuCores(5))
-	return dominantResourceShare(ca, nil), dominantResourceShare(cache.hm.Cohort("cb"), nil)
 }
 
 // TestHistoricalBorrowingDecayFlipsOrdering verifies that as a heavy past

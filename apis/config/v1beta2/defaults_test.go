@@ -731,6 +731,64 @@ func TestSetDefaults_Configuration(t *testing.T) {
 				WaitForPodsReady: defaultWaitForPodsReady,
 			},
 		},
+		"defaulting fairSharing.historicalBorrowing.borrowingSamplingInterval": {
+			original: &Configuration{
+				InternalCertManagement: &InternalCertManagement{
+					Enable: new(false),
+				},
+				FairSharing: &FairSharing{
+					HistoricalBorrowing: &HistoricalBorrowingConfig{},
+				},
+			},
+			want: &Configuration{
+				Namespace:         new(DefaultNamespace),
+				ControllerManager: defaultCtrlManagerConfigurationSpec,
+				InternalCertManagement: &InternalCertManagement{
+					Enable: new(false),
+				},
+				ClientConnection: defaultClientConnection,
+				FairSharing: &FairSharing{
+					HistoricalBorrowing: &HistoricalBorrowingConfig{
+						BorrowingSamplingInterval: metav1.Duration{Duration: 5 * time.Minute},
+					},
+				},
+				Integrations:                 defaultIntegrations,
+				MultiKueue:                   defaultMultiKueue,
+				ManagedJobsNamespaceSelector: defaultManagedJobsNamespaceSelector,
+				VisibilityServer:             defaultVisibilityServer,
+				WaitForPodsReady:             defaultWaitForPodsReady,
+			},
+		},
+		"respecting provided fairSharing.historicalBorrowing.borrowingSamplingInterval": {
+			original: &Configuration{
+				InternalCertManagement: &InternalCertManagement{
+					Enable: new(false),
+				},
+				FairSharing: &FairSharing{
+					HistoricalBorrowing: &HistoricalBorrowingConfig{
+						BorrowingSamplingInterval: metav1.Duration{Duration: time.Minute},
+					},
+				},
+			},
+			want: &Configuration{
+				Namespace:         new(DefaultNamespace),
+				ControllerManager: defaultCtrlManagerConfigurationSpec,
+				InternalCertManagement: &InternalCertManagement{
+					Enable: new(false),
+				},
+				ClientConnection: defaultClientConnection,
+				FairSharing: &FairSharing{
+					HistoricalBorrowing: &HistoricalBorrowingConfig{
+						BorrowingSamplingInterval: metav1.Duration{Duration: time.Minute},
+					},
+				},
+				Integrations:                 defaultIntegrations,
+				MultiKueue:                   defaultMultiKueue,
+				ManagedJobsNamespaceSelector: defaultManagedJobsNamespaceSelector,
+				VisibilityServer:             defaultVisibilityServer,
+				WaitForPodsReady:             defaultWaitForPodsReady,
+			},
+		},
 	}
 
 	for name, tc := range testCases {
@@ -742,7 +800,6 @@ func TestSetDefaults_Configuration(t *testing.T) {
 		})
 	}
 }
-
 func TestSetDefaults_ConfigurationMetricsAccessControl(t *testing.T) {
 	cases := map[string]struct {
 		gate bool
@@ -763,23 +820,6 @@ func TestSetDefaults_ConfigurationMetricsAccessControl(t *testing.T) {
 			SetDefaults_Configuration(cfg)
 			if diff := cmp.Diff(tc.want, cfg.Metrics.AccessControlMode); diff != "" {
 				t.Errorf("unexpected metrics access control mode (-want,+got):\n%s", diff)
-			}
-		})
-	}
-}
-
-func TestSetDefaults_HistoricalBorrowingSamplingInterval(t *testing.T) {
-	for name, tc := range map[string]struct{ in, want time.Duration }{
-		"unset defaults to 5m": {in: 0, want: 5 * time.Minute},
-		"explicit is kept":     {in: time.Minute, want: time.Minute},
-	} {
-		t.Run(name, func(t *testing.T) {
-			cfg := &Configuration{FairSharing: &FairSharing{
-				HistoricalBorrowing: &HistoricalBorrowingConfig{BorrowingSamplingInterval: metav1.Duration{Duration: tc.in}},
-			}}
-			SetDefaults_Configuration(cfg)
-			if got := cfg.FairSharing.HistoricalBorrowing.BorrowingSamplingInterval.Duration; got != tc.want {
-				t.Errorf("borrowingSamplingInterval = %v, want %v", got, tc.want)
 			}
 		})
 	}

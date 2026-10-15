@@ -40,6 +40,7 @@ import (
 // algorithm; only the typed accessors and cache calls differ, supplied via the
 // adapter fields below.
 type historicalBorrowingReconciler[T client.Object] struct {
+	name    string
 	client  client.Client
 	cache   *schdcache.Cache
 	clock   clock.Clock
@@ -111,11 +112,15 @@ func (r *historicalBorrowingReconciler[T]) Reconcile(ctx context.Context, req re
 	return reconcile.Result{RequeueAfter: interval}, nil
 }
 
-func (r *historicalBorrowingReconciler[T]) historicalStatus(obj T) *kueue.HistoricalBorrowingStatus {
-	if fs := r.fairSharing(obj); fs != nil {
-		return fs.HistoricalBorrowingStatus
+func historicalBorrowingStatus(fs *kueue.FairSharingStatus) *kueue.HistoricalBorrowingStatus {
+	if fs == nil {
+		return nil
 	}
-	return nil
+	return fs.HistoricalBorrowingStatus
+}
+
+func (r *historicalBorrowingReconciler[T]) historicalStatus(obj T) *kueue.HistoricalBorrowingStatus {
+	return historicalBorrowingStatus(r.fairSharing(obj))
 }
 
 // leader reports whether this replica is the elected leader. The channel is
@@ -138,6 +143,7 @@ func (r *historicalBorrowingReconciler[T]) historicalStatusChanged(e event.Updat
 
 func (r *historicalBorrowingReconciler[T]) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
+		Named(r.name).
 		For(r.newObj(), builder.WithPredicates(predicate.Funcs{UpdateFunc: r.historicalStatusChanged})).
 		WithOptions(controller.Options{NeedLeaderElection: new(false)}).
 		Complete(r)
@@ -150,6 +156,7 @@ func newHistoricalBorrowingCQReconciler(
 	elected <-chan struct{},
 ) *historicalBorrowingReconciler[*kueue.ClusterQueue] {
 	return &historicalBorrowingReconciler[*kueue.ClusterQueue]{
+		name:    "historical_borrowing_clusterqueue_controller",
 		client:  c,
 		cache:   cache,
 		clock:   clock.RealClock{},
@@ -170,6 +177,7 @@ func newHistoricalBorrowingCQReconciler(
 
 func newHistoricalBorrowingCohortReconciler(c client.Client, cache *schdcache.Cache, cfg *configapi.HistoricalBorrowingConfig, elected <-chan struct{}) *historicalBorrowingReconciler[*kueue.Cohort] {
 	return &historicalBorrowingReconciler[*kueue.Cohort]{
+		name:    "historical_borrowing_cohort_controller",
 		client:  c,
 		cache:   cache,
 		clock:   clock.RealClock{},

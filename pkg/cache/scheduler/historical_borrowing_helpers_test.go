@@ -41,13 +41,6 @@ const halfLife = time.Hour
 
 // cpuFR is declared in oversized_limits_test.go within this package.
 
-// amountI64 returns the int64 value of a. Test amounts are small, so the
-// out-of-range case never occurs.
-func amountI64(a resources.Amount) int64 {
-	v, _ := a.Int64()
-	return v
-}
-
 // cpuHistory returns the node's remembered cpu borrowing, in milliCPU.
 func cpuHistory(rn resourceNode) float64 {
 	return rn.HistoricalBorrowing[corev1.ResourceCPU]
@@ -119,11 +112,7 @@ func cpuHistoryStatus(milli int64) *kueue.HistoricalBorrowingStatus {
 // delete and recreate the CQ get a fresh object each time.
 func singleFlavorCQ() *kueue.ClusterQueue {
 	return utiltestingapi.MakeClusterQueue("cq").
-		ResourceGroup(
-			*utiltestingapi.MakeFlavorQuotas("default").
-				ResourceQuotaWrapper("cpu").NominalQuota("10").Append().
-				Obj(),
-		).
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj()).
 		Cohort("cohort").
 		Obj()
 }
@@ -131,11 +120,7 @@ func singleFlavorCQ() *kueue.ClusterQueue {
 // singleFlavorCohort builds the Cohort ("cohort", nominal cpu 20) parent.
 func singleFlavorCohort() *kueue.Cohort {
 	return utiltestingapi.MakeCohort("cohort").
-		ResourceGroup(
-			*utiltestingapi.MakeFlavorQuotas("default").
-				ResourceQuotaWrapper("cpu").NominalQuota("20").Append().
-				Obj(),
-		).
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "20").Obj()).
 		Obj()
 }
 
@@ -157,11 +142,7 @@ func newSingleFlavorCache(t *testing.T, cfg *configapi.HistoricalBorrowingConfig
 
 	ctx, log := utiltesting.ContextWithLog(t)
 	cohort := utiltestingapi.MakeCohort("cohort").
-		ResourceGroup(
-			*utiltestingapi.MakeFlavorQuotas("default").
-				ResourceQuotaWrapper("cpu").NominalQuota(cohortNominal).Append().
-				Obj(),
-		).
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, cohortNominal).Obj()).
 		Obj()
 	cache := New(utiltesting.NewFakeClient(), WithFairSharing(true), WithHistoricalBorrowing(cfg))
 	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("default").Obj())
@@ -170,11 +151,7 @@ func newSingleFlavorCache(t *testing.T, cfg *configapi.HistoricalBorrowingConfig
 	}
 	for _, spec := range cqs {
 		cq := utiltestingapi.MakeClusterQueue(spec.name).
-			ResourceGroup(
-				*utiltestingapi.MakeFlavorQuotas("default").
-					ResourceQuotaWrapper("cpu").NominalQuota(spec.nominal).Append().
-					Obj(),
-			).
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, spec.nominal).Obj()).
 			Cohort("cohort").
 			Obj()
 		if err := cache.AddClusterQueue(ctx, cq); err != nil {
@@ -221,9 +198,7 @@ func newGPUCache(t *testing.T, cfg *configapi.HistoricalBorrowingConfig) *Cache 
 
 	ctx, log := utiltesting.ContextWithLog(t)
 	gpuQuotas := func(nominal string) kueue.FlavorQuotas {
-		return *utiltestingapi.MakeFlavorQuotas("default").
-			ResourceQuotaWrapper(hbGPU).NominalQuota(nominal).Append().
-			Obj()
+		return *utiltestingapi.MakeFlavorQuotas("default").Resource(hbGPU, nominal).Obj()
 	}
 	cache := New(utiltesting.NewFakeClient(), WithFairSharing(true), WithHistoricalBorrowing(cfg))
 	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("default").Obj())
@@ -246,23 +221,15 @@ func newTwoFlavorCache(t *testing.T) *Cache {
 	ctx, log := utiltesting.ContextWithLog(t)
 	cq := utiltestingapi.MakeClusterQueue("cq").
 		ResourceGroup(
-			*utiltestingapi.MakeFlavorQuotas("f1").
-				ResourceQuotaWrapper("cpu").NominalQuota("10").Append().
-				Obj(),
-			*utiltestingapi.MakeFlavorQuotas("f2").
-				ResourceQuotaWrapper("cpu").NominalQuota("10").Append().
-				Obj(),
+			*utiltestingapi.MakeFlavorQuotas("f1").Resource(corev1.ResourceCPU, "10").Obj(),
+			*utiltestingapi.MakeFlavorQuotas("f2").Resource(corev1.ResourceCPU, "10").Obj(),
 		).
 		Cohort("cohort").
 		Obj()
 	cohort := utiltestingapi.MakeCohort("cohort").
 		ResourceGroup(
-			*utiltestingapi.MakeFlavorQuotas("f1").
-				ResourceQuotaWrapper("cpu").NominalQuota("20").Append().
-				Obj(),
-			*utiltestingapi.MakeFlavorQuotas("f2").
-				ResourceQuotaWrapper("cpu").NominalQuota("20").Append().
-				Obj(),
+			*utiltestingapi.MakeFlavorQuotas("f1").Resource(corev1.ResourceCPU, "20").Obj(),
+			*utiltestingapi.MakeFlavorQuotas("f2").Resource(corev1.ResourceCPU, "20").Obj(),
 		).
 		Obj()
 

@@ -238,11 +238,11 @@ var _ = ginkgo.Describe("Scheduler Historical Borrowing Fair Sharing", ginkgo.La
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 	}
 
-	eventuallyCohortBorrowedCPU := func(cohortName string, timeout time.Duration, check func(g gomega.Gomega, borrowed resource.Quantity)) {
+	eventuallyCohortBorrowedCPU := func(cohortName string, check func(g gomega.Gomega, borrowed resource.Quantity)) {
 		ginkgo.GinkgoHelper()
 		gomega.Eventually(func(g gomega.Gomega) {
 			check(g, cohortBorrowedCPU(g, cohortName))
-		}, timeout, behavioral.Interval).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 	}
 
 	// seedAndRestart pins a known remembered-borrowing value on a ClusterQueue
@@ -266,7 +266,7 @@ var _ = ginkgo.Describe("Scheduler Historical Borrowing Fair Sharing", ginkgo.La
 		fwk.StopManager(ctx)
 		seedCohortBorrowedCPU(cohortName, cpu, time.Now().Add(-2*time.Second))
 		startHB(fs)
-		eventuallyCohortBorrowedCPU(cohortName, behavioral.Timeout, func(g gomega.Gomega, borrowed resource.Quantity) {
+		eventuallyCohortBorrowedCPU(cohortName, func(g gomega.Gomega, borrowed resource.Quantity) {
 			g.Expect(borrowed.Cmp(resource.MustParse("1"))).To(gomega.Equal(1))
 		})
 	}
@@ -569,7 +569,7 @@ var _ = ginkgo.Describe("Scheduler Historical Borrowing Fair Sharing", ginkgo.La
 		startHB(hbFairSharing(time.Second, 30*time.Second))
 
 		ginkgo.By("Expecting the cohort's restored value to be halved by the first sample")
-		eventuallyCohortBorrowedCPU("ch1", behavioral.Timeout, func(g gomega.Gomega, borrowed resource.Quantity) {
+		eventuallyCohortBorrowedCPU("ch1", func(g gomega.Gomega, borrowed resource.Quantity) {
 			// ch1 has no current borrowing, so the restored 4 cpu only decays: a
 			// value in (1, 4) proves both seed-from-status and that a post-restart
 			// sample (reconcile) ran on the cohort path.

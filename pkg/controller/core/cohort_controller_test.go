@@ -632,6 +632,15 @@ func TestCohortReconcilerFilters(t *testing.T) {
 			}(),
 			want: false,
 		},
+		"updating status.fairSharing.historicalBorrowingStatus returns true": {
+			old: utiltestingapi.MakeCohort("cohort").Obj(),
+			new: func() *kueue.Cohort {
+				c := utiltestingapi.MakeCohort("cohort").Obj()
+				c.Status.FairSharing = hbStatus("5", time.Now())
+				return c
+			}(),
+			want: true,
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

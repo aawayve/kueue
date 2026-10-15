@@ -886,10 +886,8 @@ type HistoricalBorrowingConfig struct {
 	// borrowingSamplingInterval is how often the controller samples current
 	// borrowing and folds it into the decayed borrowing average. Each sample
 	// writes the status of every ClusterQueue and Cohort with remembered
-	// borrowing, so short intervals increase API server load. Each ClusterQueue
-	// status write also retries the inadmissible workloads in its cohort tree,
-	// so a tree is retried up to once per interval for each of its
-	// ClusterQueues with remembered borrowing.
+	// borrowing, so short intervals increase API server load. Each status write
+	// also retries the inadmissible workloads in its cohort tree.
 	// Defaults to 5min. Must be at least 1s.
 	BorrowingSamplingInterval metav1.Duration `json:"borrowingSamplingInterval"`
 
