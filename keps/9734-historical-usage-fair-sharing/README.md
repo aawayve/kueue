@@ -1,646 +1,605 @@
 # KEP-9734: Historical Borrowing Fair Sharing
 
-
-
+<!-- toc -->
 - [Summary](#summary)
 - [Motivation](#motivation)
-  - [DRS limitations that historical borrowing addresses](#drs-limitations-that-historical-borrowing-addresses)
   - [Goals](#goals)
   - [Non-Goals](#non-goals)
 - [Proposal](#proposal)
-  - [Historical borrowing computation](#historical-borrowing-computation)
-  - [Entry penalty](#entry-penalty)
-  - [Interaction with Admission Fair Sharing](#interaction-with-admission-fair-sharing)
   - [User Stories](#user-stories)
-    - [Story 1: bursty tenants with weekly budgets](#story-1-bursty-tenants-with-weekly-budgets)
-    - [Story 2: post-burst priority](#story-2-post-burst-priority)
-    - [Story 3: leniency for new borrowers](#story-3-leniency-for-new-borrowers)
+    - [Story 1: A week-long burst leaves no priority for a peer that stayed idle](#story-1-a-week-long-burst-leaves-no-priority-for-a-peer-that-stayed-idle)
+    - [Story 2: A long-running borrower and a new borrower tie when they borrow the same amount](#story-2-a-long-running-borrower-and-a-new-borrower-tie-when-they-borrow-the-same-amount)
+    - [Story 3: A sub-cohort that drains its queues loses its borrowing memory](#story-3-a-sub-cohort-that-drains-its-queues-loses-its-borrowing-memory)
+  - [Notes](#notes)
   - [Risks and Mitigations](#risks-and-mitigations)
+    - [A long half-life delays recovery after a burst](#a-long-half-life-delays-recovery-after-a-burst)
+    - [Short sampling intervals increase API server write load](#short-sampling-intervals-increase-api-server-write-load)
+    - [Re-enabling after a long outage reuses saved status unless cleared](#re-enabling-after-a-long-outage-reuses-saved-status-unless-cleared)
 - [Design Details](#design-details)
-  - [API changes](#api-changes)
-    - [Kueue configuration](#kueue-configuration)
-    - [Fair sharing status](#fair-sharing-status)
-  - [Historical borrowing computation (math)](#historical-borrowing-computation-math)
-  - [Entry penalty (math and rollup)](#entry-penalty-math-and-rollup)
-  - [DominantResourceShare with strategy delegation](#dominantresourceshare-with-strategy-delegation)
-  - [Per-node borrowing tracking](#per-node-borrowing-tracking)
-  - [State persistence](#state-persistence)
-  - [Preemption behavior](#preemption-behavior)
-  - [Preemption frequency bounds](#preemption-frequency-bounds)
-    - [Control-theory perspective](#control-theory-perspective)
+  - [API](#api)
+    - [Configuration API](#configuration-api)
+    - [ClusterQueue and Cohort Status API](#clusterqueue-and-cohort-status-api)
+  - [Validation](#validation)
+  - [Handling](#handling)
+    - [Periodic sampling and exponential decay](#periodic-sampling-and-exponential-decay)
+    - [Effective borrowing and DRS calculation](#effective-borrowing-and-drs-calculation)
+    - [State persistence and leader election](#state-persistence-and-leader-election)
+  - [Feature interactions](#feature-interactions)
   - [Test Plan](#test-plan)
-    - [Unit Tests](#unit-tests)
+    - [Prerequisite testing updates](#prerequisite-testing-updates)
+    - [Unit tests](#unit-tests)
     - [Integration tests](#integration-tests)
-  - [Performance Impact](#performance-impact)
+    - [e2e tests](#e2e-tests)
   - [Graduation Criteria](#graduation-criteria)
     - [Alpha](#alpha)
     - [Beta](#beta)
-- [Notes](#notes)
 - [Implementation History](#implementation-history)
 - [Drawbacks](#drawbacks)
 - [Alternatives](#alternatives)
-
-
+<!-- /toc -->
 
 ## Summary
 
-This KEP adds a `HistoricalBorrowing` strategy for Dominant Resource Share
-(DRS): instead of asking "who is borrowing the most right now?" it asks "who
-has borrowed the most over time?". The decay mechanism from KEP-4136
-(Admission Fair Sharing) is reused at the cohort level, while the DRS
-aggregation from KEP-1714 stays unchanged. The strategy applies to every node
-in the cohort tree, so flat and
-[hierarchical cohorts](https://kueue.sigs.k8s.io/docs/concepts/cohort/) behave
-the same way.
+This KEP adds a `HistoricalBorrowing` strategy to cohort-level Fair Sharing so
+that Dominant Resource Share (DRS) ordering and preemption account for a
+half-life decayed average of past borrowing alongside current borrowing, across
+both `ClusterQueue`s and `Cohort`s.
 
 ## Motivation
 
-Kueue's cohort-level Fair Sharing (KEP-1714) uses DRS, a point-in-time metric.
-KEP-1714 explicitly listed historical data as a non-goal but noted the design
-should be "expandable to support history-based Fair Sharing without major
-redesign." KEP-4136 added half-life decay but only inside a single CQ, not
-across CQs in a cohort.
+Currently, cohort-level Fair Sharing ([KEP-1714](../1714-fair-sharing/README.md))
+computes each `ClusterQueue` or `Cohort` share from instantaneous borrowing only.
+The moment a `ClusterQueue` finishes a week-long burst that consumed 80% of a
+shared `Cohort`, its DRS drops to `0`, making it indistinguishable from a peer
+`ClusterQueue` that has been idle for months.
 
-### DRS limitations that historical borrowing addresses
+When two `ClusterQueue`s later contend for shared capacity:
 
-A CQ that hogs 80% of the cohort for a week gets `DRS = 0` the moment its
-workloads finish, so it looks the same as a CQ that has been idle for months.
-A tenant that has just used a lot can go idle briefly and immediately get
-full scheduling and preemption priority back. There is no way today to
-penalise recent heavy use.
+- A tenant that just finished a large burst immediately regains full admission
+  and preemption priority over a tenant that has not borrowed at all.
+- Two tenants currently borrowing the same amount have the same share even if
+  one has been borrowing for days and the other started a minute ago.
+- Admission Fair Sharing (KEP-4136) decays historical usage only across
+  `LocalQueue`s inside a single `ClusterQueue`, not across `ClusterQueue`s or
+  `Cohort`s.
 
 ### Goals
 
-- Let admins use historical borrowing (not just current borrowing) to drive
-both admission ordering and preemption choices across CQs in a cohort, so
-the two stay consistent.
-- Stop preemption from cycling back and forth under sustained contention.
-Combined with KEP-9876's `minAdmitDuration`, every admitted workload also
-gets a guaranteed minimum runtime before it becomes a fair-sharing
-preemption candidate.
-- Work alongside KEP-1714 and KEP-4136 rather than replacing them.
+- Penalize recent heavy borrowing when ordering admissions and selecting
+  preemption targets across `ClusterQueue`s and `Cohort`s.
+- Allow previously idle or light-borrowing queues to borrow more shared
+  capacity than recent heavy borrowers while catching up, without losing
+  nominal-quota protection or causing preemption ping-pong.
+- Persist decayed borrowing in `ClusterQueue` and `Cohort` status so history
+  survives `kueue-controller-manager` restarts and leader failovers.
 
 ### Non-Goals
 
-- Replace DRS. The two strategies coexist; borrowing remains the default.
-- Change how Admission Fair Sharing (KEP-4136) works inside a single
-ClusterQueue. This KEP works at the cohort level (between CQs); AFS works
-inside a CQ. The two are independent and can both be on at the same time.
-- Store time series data or provide billing-grade accounting.
+- Replace instantaneous DRS (`Borrowing` remains the default strategy).
+- Change how Admission Fair Sharing works across `LocalQueue`s inside a single
+  `ClusterQueue`.
+- Provide billing-grade usage accounting or store full time-series history.
 
 ## Proposal
 
-A new DRS strategy — `HistoricalBorrowing` — replaces instantaneous borrowing
-with half-life decayed borrowing as the *input* to the existing DRS
-aggregation. Aggregation, weights and downstream code stay unchanged.
+Add a `strategy` field (`Borrowing` or `HistoricalBorrowing`) and a
+`historicalBorrowing` configuration block under `fairSharing` in the Kueue
+`Configuration`.
 
-### Historical borrowing computation
-
-For each fair-sharing node (CQ or sub-Cohort), Kueue tracks how much that
-node has been borrowing above its own quota over time. The signal fades over
-a configurable half-life. A node that stayed within its quota accumulates
-nothing; a node that has been bursting into shared capacity keeps a memory
-of that borrowing for a while. There is no extra config to set up — no
-resource weights to pick. See
-[Historical borrowing computation (math)](#historical-borrowing-computation-math)
-for the EMA formulas.
-
-### Entry penalty
-
-When a workload is admitted, its node's historical borrowing is bumped up
-right away. This stops a CQ that has just borrowed a lot from staying at the
-front of the next preemption decision only because the sampler hasn't run
-yet. Unlike KEP-4136 (which penalises total usage), the penalty here only
-counts the *extra borrowing* the admission caused. So an admission that
-fits inside a node's own quota costs nothing. In a hierarchical cohort the
-bump also flows up to every ancestor whose borrowing grew. See
-[Entry penalty (math and rollup)](#entry-penalty-math-and-rollup).
-
-### Interaction with Admission Fair Sharing
-
-AFS (KEP-4136) and historical borrowing work at different levels. AFS decays
-total usage *inside* a CQ; this KEP decays
-`max(0, usage - subtreeQuota)` at every fair-sharing node. AFS keeps working
-exactly as today. If you only have one CQ and no cohort, only AFS applies
-and this KEP does nothing.
+When `HistoricalBorrowing` is selected, `kueue-controller-manager` periodically
+samples each `ClusterQueue` and `Cohort`'s current borrowing above its quota,
+folds it into an exponentially decayed moving average (EMA) with a configurable
+half-life, persists the EMA in `status.fairSharing.historicalBorrowingStatus`,
+and computes each node's DRS from `currentBorrowing + k * decayedBorrowing`.
 
 ### User Stories
 
-#### Story 1: bursty tenants with weekly budgets
+#### Story 1: A week-long burst leaves no priority for a peer that stayed idle
 
-As a cluster admin on a shared GPU cluster, I want bursty teams to be able to
-borrow heavily into unused capacity without being preempted on the spot, as
-long as their cumulative usage over the week stays within their fair share.
-Today, fair sharing preempts teams the moment they borrow above nominal, even
-if they have been idle for days.
+Team A borrows all idle GPUs in a shared `Cohort` for a week and then finishes
+its batch. Team A and Team B then both submit new borrowing jobs at the same
+time. Currently, both teams have `DRS = 0` when the burst ends, so Team A's new
+workloads compete on equal footing with Team B's.
 
-#### Story 2: post-burst priority
+With `HistoricalBorrowing`, Team A retains a decayed borrowing penalty after
+its burst ends, so Team B's pending workloads are admitted first:
 
-As a cluster admin with two departments sharing a cohort, after one
-department drains a week-long batch I want the other department's pending
-workloads to get priority for the next period — instead of both being treated
-equally the moment the first department's workloads finish, which is what
-fair sharing does today.
+```yaml
+apiVersion: config.kueue.x-k8s.io/v1beta2
+kind: Configuration
+fairSharing:
+  strategy: HistoricalBorrowing
+  historicalBorrowing:
+    borrowingHalfLifeTime: 24h
+    borrowingSamplingInterval: 5m
+    borrowingHistoryWeight: "1"
+```
 
-#### Story 3: leniency for new borrowers
+#### Story 2: A long-running borrower and a new borrower tie when they borrow the same amount
 
-Two teams currently borrow the same amount, but one has been borrowing for a
-week and the other started five minutes ago. I want the new borrower treated
-more leniently than the long-running one.
+Team A and Team B have equal nominal quotas and equal weights in the same
+`Cohort`. Team A has been borrowing 16 GPUs for 24 hours; Team B has just
+started borrowing 16 GPUs. When all `Cohort` capacity is full and Team B needs
+8 more GPUs, current Fair Sharing sees both teams at equal current borrowing
+and refuses to let Team B preempt Team A.
+
+With `HistoricalBorrowing`, Team A's effective borrowing includes its decayed
+history (`16 + 1 * decayedBorrowing`), raising Team A's DRS above Team B's
+post-admission DRS so Team B can preempt 8 GPUs from Team A and catch up:
+
+```yaml
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: team-a
+spec:
+  cohortName: shared-gpus
+  fairSharing:
+    weight: 1
+```
+
+#### Story 3: A sub-cohort that drains its queues loses its borrowing memory
+
+An organization groups `ClusterQueue`s under department `Cohort`s (`dept-a` and
+`dept-b`) inside a root `Cohort`. `dept-a` borrows heavily from `dept-b`
+through one of its `ClusterQueue`s and then drains that queue before submitting
+work to a sibling `ClusterQueue` in `dept-a`.
+
+Because `kueue-controller-manager` tracks and persists decayed borrowing on
+each `Cohort` as well as each `ClusterQueue`, `dept-a` keeps its historical
+borrowing score when compared against `dept-b`:
+
+```yaml
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: Cohort
+metadata:
+  name: dept-a
+spec:
+  parentName: org-root
+  fairSharing:
+    weight: 1
+```
+
+### Notes
+
+- If a `ClusterQueue` or `Cohort` is deleted and recreated with the same name
+  within one sampling interval before the delete event is processed, the
+  recreated object can inherit the previous in-memory history, which then
+  decays normally.
 
 ### Risks and Mitigations
 
-- **Warm-up period.** When the strategy is switched on, historical
-borrowing is seeded from current borrowing, so CQs that are already
-over-borrowing start with sensible scores. Reaching steady state still
-takes 1-2 half-lives, but the system is usable right away.
-- **Strategy-switch hysteresis.** `Borrowing → HistoricalBorrowing` seeds
-the EMA from current borrowing on the first sampling tick.
-`HistoricalBorrowing → Borrowing` discards historical state — operators
-should expect a clean slate on the way back, and a fresh warm-up if the
-strategy is toggled on again later.
-- **Two DRS strategies add complexity.** Both use the same DRS aggregation
-and the same `DRS` struct; only the input differs.
-- **Preemption could cycle under sustained contention.** Scores change over
-time, so the "winner" can flip and trigger preemption in the other
-direction. Two mechanisms prevent this: a predictive guard introduced by
-this KEP that skips a preemption if it would just flip the scores back
-within the projection window, and the hard `minAdmitDuration` floor from
-KEP-9876. See [Preemption frequency bounds](#preemption-frequency-bounds).
+#### A long half-life delays recovery after a burst
+
+If an administrator configures `borrowingHalfLifeTime` much longer than the
+workload burst cycle, a `ClusterQueue` that burst into idle capacity will keep
+an elevated DRS for several half-lives even after returning within its nominal
+quota.
+
+Mitigation: History never marks a `ClusterQueue` as borrowing when its current
+usage is at or below nominal quota, so workloads that fit within the queue's
+own nominal quota keep their priority. Administrators can also lower
+`borrowingHistoryWeight` (for example to `0.5`) or shorten
+`borrowingHalfLifeTime`.
+
+#### Short sampling intervals increase API server write load
+
+Each sampling tick patches `status.fairSharing.historicalBorrowingStatus` on
+every `ClusterQueue` and `Cohort` whose historical borrowing is non-zero, and
+wakes the scheduler to retry inadmissible workloads in affected cohorts.
+
+Mitigation: `borrowingSamplingInterval` defaults to `5m` and is validated to be
+at least `1s`. Nodes that are not borrowing and have no residual history are
+skipped without an API write.
+
+#### Re-enabling after a long outage reuses saved status unless cleared
+
+After a restart, failover, or a period with `HistoricalBorrowing` disabled, the
+first sample decays the saved `borrowedResources` across the elapsed time since
+`lastUpdate` and credits current borrowing over that same span. This is
+accurate across restarts and failovers where workloads kept running, but can
+over-credit a burst that started just before the strategy was re-enabled after
+days off.
+
+Mitigation: Document that administrators re-enabling `HistoricalBorrowing`
+after a long period off can clear `status.fairSharing.historicalBorrowingStatus`
+to start fresh.
 
 ## Design Details
 
-### API changes
+### API
 
-#### Kueue configuration
+#### Configuration API
 
-Add a `Strategy` field and an optional `HistoricalBorrowing` config block
-to the existing `FairSharing` struct:
+Add `Strategy` and `HistoricalBorrowing` to `FairSharing` in the
+`config.kueue.x-k8s.io/v1beta2` Configuration API:
 
 ```go
 type FairSharing struct {
-    Enable               bool                  `json:"enable"`
-    PreemptionStrategies []PreemptionStrategy  `json:"preemptionStrategies,omitempty"`
+	// preemptionStrategies indicates which constraints should be satisfied in
+	// preemption.
+	PreemptionStrategies []PreemptionStrategy `json:"preemptionStrategies"`
 
-    // Strategy selects what data feeds the DRS score computation
-    // for cohort-level ordering and preemption.
-    // - Borrowing: instantaneous borrowing ratio (default).
-    // - HistoricalBorrowing: half-life decayed borrowing over time.
-    // +optional
-    Strategy DRSStrategy `json:"strategy,omitempty"`
+	// strategy selects what data feeds the dominant resource share (DRS) score
+	// used for cohort-level ordering and preemption.
+	// Possible values are:
+	// - Borrowing: the DRS score reflects only instantaneous borrowing, i.e. the
+	//   amount a ClusterQueue or Cohort currently uses above its nominal quota.
+	//   This is the default.
+	// - HistoricalBorrowing: the DRS score reflects a half-life decayed average of
+	//   past borrowing, so a ClusterQueue that borrowed recently keeps paying a
+	//   share penalty for a while after it stops. LessThanInitialShare must also
+	//   pass on current borrowing alone, so history never breaks a tie.
+	//   Requires the HistoricalBorrowingFairSharing feature gate to be enabled
+	//   and historicalBorrowing to be set.
+	// +optional
+	Strategy DRSStrategy `json:"strategy,omitempty"`
 
-    // historicalBorrowing configures the half-life decay parameters for
-    // cohort-level historical borrowing scoring.
-    // Only used when Strategy = HistoricalBorrowing.
-    // +optional
-    HistoricalBorrowing *HistoricalBorrowingConfig `json:"historicalBorrowing,omitempty"`
+	// historicalBorrowing configures the half-life decay for cohort-level
+	// historical borrowing. It is required when strategy is HistoricalBorrowing and
+	// must be unset otherwise.
+	// +optional
+	HistoricalBorrowing *HistoricalBorrowingConfig `json:"historicalBorrowing,omitempty"`
 }
 
+// DRSStrategy selects the data source for the dominant resource share score.
 type DRSStrategy string
 
 const (
-    DRSStrategyBorrowing           DRSStrategy = "Borrowing"
-    DRSStrategyHistoricalBorrowing DRSStrategy = "HistoricalBorrowing"
+	DRSStrategyBorrowing           DRSStrategy = "Borrowing"
+	DRSStrategyHistoricalBorrowing DRSStrategy = "HistoricalBorrowing"
 )
 
 type HistoricalBorrowingConfig struct {
-    // borrowingHalfLifeTime is the time after which historical borrowing
-    // decays by half. Defaults to 24h.
-    // +optional
-    BorrowingHalfLifeTime metav1.Duration `json:"borrowingHalfLifeTime"`
+	// borrowingHalfLifeTime is the time after which a past borrowing sample
+	// contributes half as much to the decayed borrowing average. Larger values
+	// make the share penalty fade more slowly after borrowing stops.
+	// Saved history is reused when the strategy is enabled again; clear
+	// status.fairSharing.historicalBorrowingStatus to start fresh.
+	// Must be greater than zero. Required when strategy is HistoricalBorrowing.
+	BorrowingHalfLifeTime metav1.Duration `json:"borrowingHalfLifeTime"`
 
-    // borrowingSamplingInterval is how often borrowing snapshots are
-    // taken. Defaults to 5m.
-    // +optional
-    BorrowingSamplingInterval metav1.Duration `json:"borrowingSamplingInterval"`
+	// borrowingSamplingInterval is how often the controller samples current
+	// borrowing and folds it into the decayed borrowing average. Each sample
+	// writes the status of every ClusterQueue and Cohort with remembered
+	// borrowing, so short intervals increase API server load. Each status write
+	// also retries the inadmissible workloads in its cohort tree.
+	// Defaults to 5min. Must be at least 1s.
+	BorrowingSamplingInterval metav1.Duration `json:"borrowingSamplingInterval"`
 
-    // preemptionProjectionHorizon is how far ahead to project DRS scores
-    // when evaluating a preemption. If the preempting CQ's projected score
-    // would exceed the target's within this horizon, the preemption is
-    // skipped to avoid oscillation. Defaults to 3 × borrowingSamplingInterval.
-    // +optional
-    PreemptionProjectionHorizon *metav1.Duration `json:"preemptionProjectionHorizon,omitempty"`
+	// borrowingHistoryWeight (k) controls how strongly past borrowing influences
+	// the dominant resource share (DRS) relative to current borrowing:
+	// `effectiveBorrowing = currentBorrowing + k * decayedBorrowing`.
+	// When an idle ClusterQueue (decayed borrowing 0) contends with an
+	// equal-weight ClusterQueue whose decayed borrowing is `H`, the idle queue
+	// can borrow `k * H` more before their DRS scores equalize.
+	// Sample values:
+	// - `0`: disables the historical penalty (equivalent to the `Borrowing` strategy).
+	// - `0.5`: gentle catch-up; each unit of decayed borrowing counts as half a
+	//   unit of current borrowing.
+	// - `1` (default): 1-for-1 catch-up; each unit of decayed borrowing counts the
+	//   same as 1 unit of current borrowing.
+	// - `2` to `10`: aggressive catch-up; past borrowers yield `k * H` of borrowable
+	//   capacity so light or new borrowers catch up faster.
+	//
+	// Must be in the range [0, 10]. Defaults to 1.
+	// +optional
+	BorrowingHistoryWeight *resource.Quantity `json:"borrowingHistoryWeight,omitempty"`
 }
 ```
 
-`HistoricalBorrowingConfig` is kept separate from `admissionFairSharing`
-because they work at different levels (cohort vs CQ) and track different
-things (borrowing above quota vs total usage).
+#### ClusterQueue and Cohort Status API
 
-Defaults (applied when `Strategy = HistoricalBorrowing` and the
-corresponding field is unset):
-
-- `borrowingHalfLifeTime`: **24h**.
-- `borrowingSamplingInterval`: **5m**.
-- `preemptionProjectionHorizon`: `3 × borrowingSamplingInterval`.
-
-If `HistoricalBorrowing` itself is `nil` while `Strategy =
-HistoricalBorrowing`, the defaulter populates an empty struct so the
-defaults above apply.
-
-Validation rules:
-
-- `borrowingHalfLifeTime > 0` if set. No lower bound — enforcing one
-would make integration and e2e tests painful (`waitForPodsReady` did the
-same).
-- `borrowingSamplingInterval > 0` if set.
-- `preemptionProjectionHorizon >= borrowingSamplingInterval` if set.
-Projecting over less than one sampling tick would be a bug, not a tuning
-choice.
-- **Strategy coherence**:
-  - `Strategy = HistoricalBorrowing` is only allowed when the
-    `HistoricalBorrowing` block is set (or the defaulter has populated
-    it).
-  - `Strategy = Borrowing` with `HistoricalBorrowing != nil` is
-    rejected — the config has no effect under `Borrowing` and is almost
-    certainly a misconfiguration.
-  - Unset `Strategy` defaults to `Borrowing`, preserving existing
-    behavior on upgrade.
-- When `Strategy = HistoricalBorrowing`, `minAdmitDuration` (from
-KEP-9876) must be set. Webhook validation enforces this presence check;
-the field's own validation is owned by KEP-9876.
-
-Recommended values (not validated):
-
-- `borrowingHalfLifeTime`: 4 hours to 7 days. Should be at least 5-6×
-`borrowingSamplingInterval` so the EMA can keep up.
-
-#### Fair sharing status
-
-The shared `FairSharingStatus` struct (used by both
-`ClusterQueue.status.fairSharing` and `Cohort.status.fairSharing`) gets an
-optional `HistoricalBorrowingStatus`:
+Add `HistoricalBorrowingStatus` to `FairSharingStatus` in `kueue.x-k8s.io/v1beta2`
+(shared by `ClusterQueue.status.fairSharing` and `Cohort.status.fairSharing`):
 
 ```go
 type FairSharingStatus struct {
-    WeightedShare             int64                      `json:"weightedShare"`
-    HistoricalBorrowingStatus *HistoricalBorrowingStatus `json:"historicalBorrowingStatus,omitempty"`
+	// weightedShare represents the maximum of the ratios of usage
+	// above nominal quota to the lendable resources in the
+	// Cohort, among all the resources provided by the Node, and
+	// divided by the weight.  If zero, it means that the usage of
+	// the Node is below the nominal quota.  If the Node has a
+	// weight of zero and is borrowing, this will return
+	// 9223372036854775807, the maximum possible share value.
+	// +required
+	WeightedShare int64 `json:"weightedShare"`
+
+	// historicalBorrowingStatus holds the decayed borrowing average used by the
+	// HistoricalBorrowing fair sharing strategy. It is managed by Kueue and only
+	// populated when the HistoricalBorrowingFairSharing feature gate is enabled and
+	// fairSharing.strategy is HistoricalBorrowing. It is persisted so the decayed
+	// average survives controller restarts and should not be edited by clients.
+	// +optional
+	HistoricalBorrowingStatus *HistoricalBorrowingStatus `json:"historicalBorrowingStatus,omitempty"`
 }
 
+// HistoricalBorrowingStatus holds the persisted, half-life decayed borrowing
+// average per resource name.
 type HistoricalBorrowingStatus struct {
-    BorrowedResources corev1.ResourceList `json:"borrowedResources"`
-    LastUpdate        metav1.Time         `json:"lastUpdate"`
+	// borrowedResources is the half-life decayed borrowing average per resource
+	// name, summed across flavors.
+	// +required
+	BorrowedResources corev1.ResourceList `json:"borrowedResources"`
+
+	// lastUpdate is the time at which borrowedResources was last sampled.
+	// +required
+	LastUpdate metav1.Time `json:"lastUpdate"`
 }
 ```
 
-Because the struct is shared, historical borrowing is visible at every
-level of a hierarchical cohort with no extra API work. `WeightedShare`
-keeps showing the score that's actually used for both strategies, so
-existing dashboards still work. `HistoricalBorrowingStatus` is only filled
-in when `Strategy = HistoricalBorrowing`, and it is load-bearing across
-restarts (see [State persistence](#state-persistence)).
+### Validation
 
-### Historical borrowing computation (math)
+Configuration defaulting runs before validation:
 
-For each fair-sharing node, the EMA from KEP-4136 is reused:
+- When `fairSharing.historicalBorrowing` is non-nil:
+  - `borrowingSamplingInterval` defaults to `5m` if zero.
+  - `borrowingHistoryWeight` defaults to `"1"` if nil.
 
-```
-borrowing(r)     = max(0, usage(r) - subtreeQuota(r))
-borrowing_sum(r) = (1 - α) × previous_borrowing_sum(r) + α × borrowing(r)
-α                = 1 - 0.5^(elapsed / halfLifeTime)
-```
+Configuration validation rejects:
 
-`subtreeQuota(r)` and `usage(r)` are the same per-node values the current
-DRS already uses (see `resourceNode` in
-[`pkg/cache/scheduler/resource_node.go`](https://github.com/kubernetes-sigs/kueue/blob/main/pkg/cache/scheduler/resource_node.go)).
-At a CQ leaf, `subtreeQuota` is the CQ's nominal quota, so the formula
-reduces to `max(0, usage - quota)`. At a Cohort, `subtreeQuota` is the
-cohort's own quota plus the capacity its children lent up to it, and
-`usage` is the sum of each child's usage above its `localQuota`. So
-`borrowing` at a Cohort means "this subtree is using more than it owns at
-this level" — the same meaning the current DRS uses.
+- `fairSharing.strategy` values other than `""`, `Borrowing`, or
+  `HistoricalBorrowing`.
+- `fairSharing.strategy: HistoricalBorrowing` when the
+  `HistoricalBorrowingFairSharing` feature gate is disabled.
+- `fairSharing.strategy: HistoricalBorrowing` when
+  `fairSharing.historicalBorrowing` is nil.
+- `fairSharing.historicalBorrowing` set when `fairSharing.strategy` is `""` or
+  `Borrowing`.
+- `borrowingHalfLifeTime <= 0`.
+- `borrowingSamplingInterval < 1s`.
+- `borrowingHistoryWeight < 0`, `borrowingHistoryWeight > 10`, or a non-finite
+  float conversion.
 
-Edge case: if `α = 1` (i.e. `samplingInterval >= halfLifeTime`) the EMA
-collapses back to current-only DRS. Keeping `halfLifeTime` 5-6× the
-sampling interval keeps `α` well under 1 in practice.
+### Handling
 
-The score plugs into the existing max-ratio aggregation unchanged. Matching
-`dominantResourceShare()` in
-[pkg/cache/scheduler/fair_sharing.go](https://github.com/kubernetes-sigs/kueue/blob/main/pkg/cache/scheduler/fair_sharing.go),
-borrowings are first summed per `ResourceName` across all flavors, then the
-max ratio is taken over `ResourceName` (with a lexicographic tie-break on
-the resource name for determinism), and `lendable(r)` is computed by
-walking from the node's parent up to the root via `calculateLendable` (so
-hierarchical comparisons stay scoped correctly):
+#### Periodic sampling and exponential decay
+
+For each `ClusterQueue` and `Cohort` node in the scheduler cache, instantaneous
+borrowing for resource `r` is summed across flavors where usage exceeds the
+node's subtree quota:
 
 ```
-borrowing[r.ResourceName] += historicalBorrowing(fr)        for each flavor fr of r
-ratio(r)                  = borrowing[r] × 1000 / lendable(r)
-score                     = max over r of (ratio(r) / fairWeight)
-                            ties broken lexicographically on r
+currentBorrowing(r) = sum over flavors f of r of max(0, usage(f) - subtreeQuota(f))
 ```
 
-### Entry penalty (math and rollup)
-
-The penalty reflects only the *increase in borrowing* caused by the admission:
+On every `borrowingSamplingInterval` (`elapsed >= borrowingSamplingInterval`
+measured on a whole-second clock), `kueue-controller-manager` updates each
+node's in-memory decayed borrowing average `decayedBorrowing(r)`:
 
 ```
-newBorrowing(r) = max(0, currentUsage(r) + totalRequests(r) - subtreeQuota(r))
-oldBorrowing(r) = max(0, currentUsage(r) - subtreeQuota(r))
-penalty(r)      = α × (newBorrowing(r) - oldBorrowing(r))
+alpha               = 1 - 0.5^(elapsed / borrowingHalfLifeTime)
+decayedBorrowing(r) = (1 - alpha) * previousDecayedBorrowing(r) + alpha * currentBorrowing(r)
 ```
 
-If the node is already borrowing `r`, the difference simplifies to
-`totalRequests(r)`. If the node is at or below quota, only the part of
-the request that pushes it above quota counts. If the admission doesn't
-cause any new borrowing for `r`, the penalty for `r` is zero.
+`decayedBorrowing(r)` is kept in floating-point accounting units (milliCPU for
+`cpu`, whole units for other resources such as GPUs) so sub-unit per-tick
+increments are not truncated to zero when `borrowingHalfLifeTime` is much
+larger than `borrowingSamplingInterval`. When `currentBorrowing(r) == 0` and
+`decayedBorrowing(r)` falls below `0.001` accounting units, the resource entry
+is dropped; when all entries are dropped, `historicalBorrowingStatus` is
+cleared to `nil`.
 
-The expression `currentUsage(r) + totalRequests(r)` matches the
-`wlReq + Usage` form already used by `dominantResourceShare()` in
-[pkg/cache/scheduler/fair_sharing.go](https://github.com/kubernetes-sigs/kueue/blob/main/pkg/cache/scheduler/fair_sharing.go)
-when the caller injects a candidate workload. In other words, `usage(r)`
-in the entry-penalty path is the **post-admission** usage, while `usage(r)`
-in the sampling path (`wlReq = nil`) is the live cached value.
+When persisted to `borrowedResources`, each entry is formatted as a decimal
+`resource.Quantity` rounded down to 9 decimal places in the resource's standard
+API unit.
 
-The DRS score always goes up after admission. As long as the node is
-borrowing at least one resource — which is also the requirement for being a
-preemption candidate — the penalty for that resource is positive, so the
-score strictly increases.
+#### Effective borrowing and DRS calculation
 
-In a hierarchical cohort, the same penalty is applied at every ancestor
-whose `usage(r) - subtreeQuota(r)` grows. This mirrors
-`accumulateFromChild` in
-[`pkg/cache/scheduler/resource_node.go`](https://github.com/kubernetes-sigs/kueue/blob/main/pkg/cache/scheduler/resource_node.go).
-If the admission fits inside a child's `localQuota`, no ancestor is bumped.
-Otherwise every ancestor whose borrowing grew gets a proportional bump
-before the next sampling tick.
+When `fairSharing.strategy` is `HistoricalBorrowing`, the DRS ratio for a node
+with positive fair-sharing weight combines instantaneous borrowing with weighted
+historical borrowing:
 
-### DominantResourceShare with strategy delegation
+```
+effectiveBorrowing(r) = currentBorrowing(r) + k * decayedBorrowing(r)
+ratio(r)              = effectiveBorrowing(r) * 1000 / lendable(r)
+weightedShare         = max over r of (ratio(r) / fairWeight)
+```
 
-`dominantResourceShare()` in
-[`pkg/cache/scheduler/fair_sharing.go`](https://github.com/kubernetes-sigs/kueue/blob/main/pkg/cache/scheduler/fair_sharing.go)
-already runs against the `dominantResourceShareNode` interface, which both
-`ClusterQueueSnapshot` and `CohortSnapshot` implement. We add a strategy
-switch there: when `Strategy = HistoricalBorrowing`, it calls a small
-`historicalBorrowingDRS()` helper that uses decayed borrowing as input. A
-`HistoricalBorrowing` field is added to the shared `resourceNode`, filled
-in during snapshot creation from each node's decayed
-`max(0, usage - subtreeQuota)`.
+where `k` is `borrowingHistoryWeight` (default `1`). Ties across resources with
+equal `ratio(r)` are broken lexicographically by resource name, matching
+`Borrowing`.
 
-Nothing else has to change. The scheduler tournament
-([`fair_sharing_iterator.go`](https://github.com/kubernetes-sigs/kueue/blob/main/pkg/scheduler/fair_sharing_iterator.go))
-and the preemption almost-LCA comparisons
-([`fairsharing/target.go`](https://github.com/kubernetes-sigs/kueue/blob/main/pkg/scheduler/preemption/fairsharing/target.go),
-[`least_common_ancestor.go`](https://github.com/kubernetes-sigs/kueue/blob/main/pkg/scheduler/preemption/fairsharing/least_common_ancestor.go))
-just call `DominantResourceShare()` and get back the right score for the
-chosen strategy, so hierarchical cohorts work out of the box. The existing
-`DRS` struct and all its callers stay the same.
+Because `currentBorrowing(r)` contributes with full weight `1` immediately,
+admitting a borrowing workload raises the node's (and its ancestor `Cohort`s')
+DRS in the scheduler snapshot right away without a separate entry-penalty
+ledger, and simulated victim removal during preemption immediately lowers the
+target's DRS.
 
-### Per-node borrowing tracking
+`status.fairSharing.weightedShare` on both `ClusterQueue` and `Cohort` reports
+the resulting history-adjusted `weightedShare`.
 
-A periodic sampling reconciler computes `max(0, usage(r) - subtreeQuota(r))`
-for every fair-sharing node and applies the same EMA as AFS. It shares the
-EMA primitives with KEP-4136 (AFS) after a small refactor of
-[pkg/util/admissionfairsharing/admission_fair_sharing.go](https://github.com/kubernetes-sigs/kueue/blob/main/pkg/util/admissionfairsharing/admission_fair_sharing.go):
+#### State persistence and leader election
 
-- Lift `calculateAlphaRate` to an exported helper (`CalculateAlphaRate`)
-  so it can be called from the cohort-level reconciler.
-- Generalise `CalculateEntryPenalty` to take
-  `(totalRequests, halfLife, samplingInterval)` instead of an
-  AFS-specific `*config.AdmissionFairSharing` struct, so AFS and
-  historical borrowing call the same function. AFS callers are migrated
-  in the same change.
+- When a `ClusterQueue` or `Cohort` is added to the scheduler cache, or when an
+  API update carries a `historicalBorrowingStatus.lastUpdate` newer than the
+  node's in-memory sample timestamp, `kueue-controller-manager` loads
+  `borrowedResources` and `lastUpdate` into memory. When no persisted status
+  exists, the node starts with empty history and its sample clock set to `now`.
+- Non-leader replicas watch `ClusterQueue` and `Cohort` status updates and load
+  newer `historicalBorrowingStatus` values into their in-memory cache so
+  history is already warm if leadership changes, without writing status.
+- Only the leader replica samples the EMA and patches
+  `status.fairSharing.historicalBorrowingStatus`. Sampling is timed from the
+  in-memory sample clock rather than the persisted status, so a failed or
+  conflicted status patch never double-applies decay on the next reconcile.
+- Whenever a `ClusterQueue` or `Cohort`'s `historicalBorrowingStatus` changes,
+  `kueue-controller-manager` notifies the queue manager so inadmissible
+  workloads in that cohort tree are retried for scheduling and preemption.
+- When a `Cohort` is deleted, its in-memory historical borrowing is cleared even
+  if the `Cohort` remains in the hierarchy as an implicit parent of child
+  queues.
+- When `HistoricalBorrowingFairSharing` is disabled or `fairSharing.strategy`
+  is `Borrowing`, the sampling reconcilers are not registered and persisted
+  `historicalBorrowingStatus` fields are ignored.
 
-This refactor is a precondition of the historical borrowing implementation
-PR; it is mechanical and does not change AFS behavior. When the strategy is
-switched on, each node's store is seeded from its current borrowing so it
-doesn't start cold.
+### Feature interactions
 
-### State persistence
-
-The in-memory `resourceNode` does not survive a Kueue manager restart, so
-the EMA must be persisted. Otherwise a tenant could time bursts around
-restarts to wipe their historical penalty.
-
-- The sampling reconciler writes the per-resource EMA to
-  `ClusterQueue.status.fairSharing.historicalBorrowingStatus` and
-  `Cohort.status.fairSharing.historicalBorrowingStatus`, with
-  `lastUpdate`, on every tick.
-- On cache rebuild (manager start), each `resourceNode`'s historical
-  borrowing is **seeded** from these status fields. If the status is
-  absent (fresh CQ/Cohort, or the strategy was just switched on), the
-  store seeds from current borrowing as before.
-- This mirrors how AFS persists `LocalQueue.status.fairSharing` in
-  [pkg/controller/core/localqueue_controller.go](https://github.com/kubernetes-sigs/kueue/blob/main/pkg/controller/core/localqueue_controller.go).
-
-`HistoricalBorrowingStatus` is therefore part of the load-bearing path,
-not just for display.
-
-### Preemption behavior
-
-Two filters work together to stop fair-sharing preemption from cycling.
-Reclaim-within-cohort and within-CQ preemption are not affected. Removing
-a workload does not immediately change the target CQ's score (this is
-what we call inertia). As an analytical consequence, both
-`LessThanOrEqualToFinalShare` (S2-a) and `LessThanInitialShare` (S2-b)
-in
-[pkg/scheduler/preemption/fairsharing/strategy.go](https://github.com/kubernetes-sigs/kueue/blob/main/pkg/scheduler/preemption/fairsharing/strategy.go)
-reduce to the same predicate at runtime —
-`target_share > preemptor_post_admission_share` — because the target's
-score is unchanged by the candidate's removal. The code paths still
-execute the configured strategies; this is a runtime-equivalence
-observation, not a refactor. Candidates are still filtered to CQs that
-are currently borrowing.
-
-1. **`minAdmitDuration` filter (hard floor).** Provided by
-   [KEP-9876](https://github.com/kubernetes-sigs/kueue/tree/main/keps/9876-cross-cluster-queue-preemption-guaranteed-runtime).
-   A workload that has not yet been running for `minAdmitDuration` is not
-   considered a fair-sharing preemption candidate. This KEP only requires
-   that the field exists and is honored on the fair-sharing preemption
-   path; the field, its admission timestamp semantics, and its validation
-   all live in KEP-9876 (also declared under `requires:` in `kep.yaml`).
-2. **Predictive preemption guard (adaptive).** Before preempting from CQ-B
-  to admit to CQ-A, project DRS scores forward by
-   `preemptionProjectionHorizon` (T):
-
-   ```
-   projected_A = (1 - α_T) × hist_borrowing_A + α_T × new_borrowing_A
-   projected_B = (1 - α_T) × hist_borrowing_B + α_T × borrowing_after_removal_B
-   α_T         = 1 - 0.5^(T / halfLifeTime)
-   ```
-
-   `hist_borrowing_A` is read **after** the entry penalty has been applied,
-   so `projected_A` reflects the post-admission state. `α_T` is the
-   continuous-time limit of repeatedly applying
-   `α_S = 1 - 0.5^(S / halfLifeTime)` over `T / S` ticks with a constant
-   new value; the EMA itself is discrete, sampled every
-   `samplingInterval`. This treats the trajectory over `[now, now+T]` as a
-   single sample with weight T.
-
-   If `projected_A > projected_B`, the preemption would just flip the
-   scores back inside the horizon — CQ-A would become the top borrower and
-   get preempted in turn — so the preemption is skipped. This adjusts
-   itself to workload size and score margin: a small workload that hardly
-   shifts the scores passes; a large one that would cause an immediate flip
-   is blocked. The guard is always on when `Strategy = HistoricalBorrowing`
-   and assumes borrowing stays roughly steady over the horizon; see
-   [Control-theory perspective](#control-theory-perspective) for when that
-   assumption breaks.
-   In hierarchical cohorts the projection compares the preempting and
-   target nodes at their *almost-LCA* — the same nodes `ComputeShares` and
-   `ComputeTargetShareAfterRemoval` in
-   [`fairsharing/target.go`](https://github.com/kubernetes-sigs/kueue/blob/main/pkg/scheduler/preemption/fairsharing/target.go)
-   already use, so the guard lines up with how shares are scoped today.
-
-### Preemption frequency bounds
-
-Current-only DRS holds no state, so it can't loop on its own. Historical
-borrowing scores change over time as the EMA decays, so under sustained
-contention the "winner" CQ will flip back and forth, and that flipping is
-what gives every tenant a turn at the shared capacity. This is on purpose
-— it's fairer than letting whichever workload was admitted first run
-forever.
-
-Without a guard, the flip period is **2 × `borrowingSamplingInterval`** no
-matter what the half-life is: after each swap the running and idle CQ
-scores end up within one entry-penalty step (α) of each other, and two
-sampling ticks are always enough to cross over again. The `minAdmitDuration`
-filter from KEP-9876 breaks the link between *how often* preemptions happen
-and *what* the scheduler decides (the same idea as Slurm's
-`PreemptExemptTime`). The scheduler can still pick a target; the filter
-just spaces those decisions out over time. This is why this KEP **requires**
-KEP-9876.
-
-Inside a single scheduling cycle, two existing properties already prevent
-A→B→A preemption: the entry penalty raises the preempting CQ's score
-(monotonicity), and removing a workload doesn't immediately lower the
-target CQ's score (inertia).
-
-#### Control-theory perspective
-
-The design lines up with a
-[PID controller](https://en.wikipedia.org/wiki/Proportional%E2%80%93integral%E2%80%93derivative_controller)
-where the error signal is "this CQ is borrowing more than its share":
-
-- **P:** Current-only DRS (`Strategy = Borrowing`) reacts to borrowing
-right now.
-- **I:** Historical borrowing reacts to borrowing built up over time, via
-EMA decay.
-- **D:** The predictive guard reacts to the trend — it looks ahead and
-blocks preemptions that would flip the scores back soon.
-
-The predictive guard assumes borrowing stays steady over the projection
-window. This is most accurate for long-running training jobs, which is also
-where flipping is most expensive (wasted GPU-hours). For high-churn
-inference workloads the assumption is weaker, but flipping is cheap there
-because the workloads are short anyway. KEP-9876's `minAdmitDuration` sits
-underneath as a hard floor, so workloads still get a minimum runtime even
-when the steady-state assumption breaks.
+- **`FairSharingPrioritizeNonBorrowing`:** Decayed history only raises the DRS
+  ratio and never marks a node as actively borrowing. Whether a `ClusterQueue`
+  or `Cohort` counts as borrowing depends on `currentBorrowing` alone, so
+  workloads that fit within a queue's nominal quota retain their non-borrowing
+  priority and cannot be preempted by fair sharing.
+- **Zero fair-sharing weight (`fairSharing.weight: 0`):** A node with weight
+  `0` receives an infinite share only when it is currently borrowing; leftover
+  historical borrowing alone does not give a weight-`0` node an infinite share.
+- **Fair-sharing preemption (`LessThanOrEqualToFinalShare` and
+  `LessThanInitialShare`):**
+  - `LessThanOrEqualToFinalShare` (S2-a) compares the preemptor's
+    post-admission history-adjusted share against the target's post-removal
+    history-adjusted share.
+  - `LessThanInitialShare` (S2-b) requires the preemptor's post-admission share
+    to be strictly less than the target's pre-removal share both **with**
+    history and **without** history (on current borrowing alone). Requiring
+    strict inequality on current borrowing prevents a history-only gap from
+    breaking a tie between two queues at equal current borrowing and causing
+    preemption ping-pong on every sampling tick.
+- **Hierarchical `Cohort`s ([KEP-79](../79-hierarchical-cohorts/README.md)):**
+  Both `ClusterQueue` and `Cohort` nodes maintain and persist their own
+  `historicalBorrowingStatus`. Admission ordering and almost-LCA preemption
+  comparisons evaluate each node's history-adjusted DRS at its level in the
+  cohort hierarchy.
+- **Admission Fair Sharing (KEP-4136):** Independent and compatible. Admission
+  Fair Sharing orders workload candidates across `LocalQueue`s inside a single
+  `ClusterQueue` using decayed total usage, while `HistoricalBorrowing` orders
+  and preempts across `ClusterQueue`s and `Cohort`s using decayed borrowing
+  above quota.
+- **Dynamic Quota Orchestration ([KEP-12382](../12382-dynamic-quota-orchestration/README.md))
+  and quota updates:** Changes to nominal or effective quota update
+  `currentBorrowing` from the next sample onward without rescaling previously
+  accumulated `borrowedResources`.
 
 ### Test Plan
 
-[x] I/we understand the owners of the involved components may require updates
-to existing tests to make this code solid enough prior to committing the
-changes necessary to implement this enhancement.
+- [x] I/we understand the owners of the involved components may require updates
+  to existing tests to make this code solid enough prior to committing the
+  changes necessary to implement this enhancement.
 
-Tests for the `minAdmitDuration` field itself (validation, admission
-timestamp anchor, candidate filtering) live in KEP-9876. The cases below
-are the ones this KEP adds on top.
+#### Prerequisite testing updates
 
-#### Unit Tests
+Extend the fair-sharing integration test setup to accept a custom `FairSharing`
+configuration so tests can configure `strategy: HistoricalBorrowing`,
+`borrowingHalfLifeTime`, `borrowingSamplingInterval`, and
+`borrowingHistoryWeight`.
 
-- Historical borrowing computation, decay, and entry-penalty math
-(addition + removal).
-- Validation: when `Strategy = HistoricalBorrowing`, the webhook rejects
-configs where `minAdmitDuration` (KEP-9876) is unset.
-- Currently-borrowing filter under the historical-borrowing strategy.
-- Predictive guard projection: scores and skip/proceed decisions across
-workload sizes and score margins; `preemptionProjectionHorizon`
-validation.
+#### Unit tests
+
+- **Configuration defaulting and validation:**
+  - Defaulting of `borrowingSamplingInterval` (`5m`) and
+    `borrowingHistoryWeight` (`"1"`).
+  - Rejection of `HistoricalBorrowing` when `HistoricalBorrowingFairSharing` is
+    disabled or `historicalBorrowing` is nil; rejection of
+    `historicalBorrowing` when `strategy` is `Borrowing`; validation of
+    `borrowingHalfLifeTime > 0`, `borrowingSamplingInterval >= 1s`, and
+    `borrowingHistoryWeight` in `[0, 10]`.
+- **Scheduler cache and DRS math:**
+  - EMA blending, multi-step half-life decay, sub-unit GPU precision, and
+    epsilon cleanup to `nil`.
+  - Decimal `Quantity` round-trip persistence and restoration.
+  - Additive DRS (`currentBorrowing + k * decayedBorrowing`) catch-up margins
+    across `k = 0`, `0.5`, `1`, and `2`, hierarchical `Cohort` DRS, weight-`0`
+    nodes with history, and current-borrowing comparison for
+    `LessThanInitialShare`.
+  - Newer-status-wins cache loading on add, follower sync, and clearing history
+    when a `Cohort` is deleted.
+- **Controller reconciliation:**
+  - Periodic sampling and status patching on the leader replica, no-op status
+    writes on follower replicas, predicate filtering of non-history updates,
+    conflict resilience without double decay, and event-burst deduplication
+    within a single sampling interval.
+  - Queue manager notification when `ClusterQueue` or `Cohort`
+    `historicalBorrowingStatus` changes.
 
 #### Integration tests
 
-Extend the existing hierarchical fair-sharing tests in
-[`test/integration/singlecluster/scheduler/fairsharing/fair_sharing_test.go`](https://github.com/kubernetes-sigs/kueue/blob/main/test/integration/singlecluster/scheduler/fairsharing/fair_sharing_test.go),
-[`pkg/scheduler/scheduler_fs_test.go`](https://github.com/kubernetes-sigs/kueue/blob/main/pkg/scheduler/scheduler_fs_test.go),
-and
-[`pkg/scheduler/preemption/preemption_fair_test.go`](https://github.com/kubernetes-sigs/kueue/blob/main/pkg/scheduler/preemption/preemption_fair_test.go)
-to cover:
+Add fair-sharing scheduler integration tests covering:
 
-- Cohort-level admission ordering and preemption targeting on historical
-borrowing; decay over burst-then-idle scenarios.
-- Predictive guard skips preemptions that would flip the scores back
-inside the horizon, while letting non-flipping preemptions through.
-- End-to-end interaction with the KEP-9876 filter under sustained
-contention (workloads inside the runtime floor are not preempted, even
-though their score would otherwise lose).
-- Coexistence with KEP-4136; strategy switch from `Borrowing` to
-`HistoricalBorrowing`.
-- Hierarchical cohorts: cousin-CQ ordering uses the almost-LCA's score;
-preemption descends toward the highest-scored sub-cohort; intermediate
-cohorts retain memory after their CQs drain; entry-penalty rolls up.
+- Admission ordering across `ClusterQueue`s and across `Cohort`s after a
+  previous borrower's burst, including preservation of nominal-quota priority
+  for the past borrower.
+- Catch-up borrowing under `borrowingHistoryWeight` (`k = 1`, `k = 2`, and
+  `k = 0` matching `Borrowing`).
+- Preemption victim selection between `ClusterQueue`s and between `Cohort`s
+  when current borrowing is tied and only historical borrowing differs,
+  including retrying a parked inadmissible workload on the next sampling tick.
+- Prevention of preemption ping-pong under `LessThanInitialShare` when two
+  queues have equal current borrowing and only history differs.
+- Weight-`0` `ClusterQueue` with historical borrowing not preempted within its
+  nominal quota.
+- Decay of `historicalBorrowingStatus` to `nil` when borrowing stops, and
+  restoration of persisted `historicalBorrowingStatus` across a cache/scheduler
+  restart.
 
-### Performance Impact
+#### e2e tests
 
-Computing the historical borrowing score is O(R) per fair-sharing node —
-about the same as the current DRS — with one float64 per resource per node
-of extra memory. The sampling goroutine runs every
-`borrowingSamplingInterval` and does one multiply per resource per node.
-The entry penalty is O(R × depth) per admission, the same shape as the
-existing `accumulateFromChild` walk. The predictive guard adds one O(R)
-projection per preemption candidate. When `Strategy = Borrowing` (the
-default), none of this code runs.
+No new e2e tests are required for Alpha because historical borrowing depends
+only on control-plane scheduling, cache state, and status reconciliation
+already exercised against a real `kube-apiserver` and `etcd` in the single-cluster
+integration suite.
 
 ### Graduation Criteria
 
 #### Alpha
 
-- `HistoricalBorrowing` DRS strategy with per-node tracking (CQ and Cohort),
-decay, and entry penalty for flat and hierarchical cohorts.
-- Predictive preemption guard.
-- Webhook validation requiring KEP-9876's `minAdmitDuration` to be set
-when `Strategy = HistoricalBorrowing`.
-- `FairSharingStatus.HistoricalBorrowingStatus` and metrics.
-- Unit + integration tests.
-- Feature gate: `HistoricalBorrowingFairSharing`.
-- Depends on KEP-9876 reaching at least alpha in the same release.
+- Feature gate `HistoricalBorrowingFairSharing` disabled by default.
+- `FairSharing.Strategy`, `FairSharing.HistoricalBorrowing`, and
+  `FairSharingStatus.HistoricalBorrowingStatus` implemented with defaulting and
+  validation.
+- Periodic EMA sampling, status persistence, and history-adjusted DRS for
+  `ClusterQueue`s and `Cohort`s.
+- Unit and integration tests passing in CI.
 
 #### Beta
 
-- Positive feedback from alpha users; open questions resolved.
-- Scalability testing with >100 CQs and >1k workloads.
-- Documentation and migration guide.
-
-## Notes
-
-- **Quota mutations.** A change to `nominalQuota` takes effect on the
-next sampling tick; the EMA itself is not rescaled. Reducing
-`nominalQuota` while historical borrowing is non-zero will increase the
-historical borrowing ratio against the new (smaller) denominator on the
-next tick.
+- `HistoricalBorrowingFairSharing` enabled by default.
+- Positive feedback from users and all reported bugs fixed.
+- User documentation and configuration examples published on the Kueue website.
+- Re-evaluate with user feedback whether an adaptive preemption projection
+  horizon or workload minimum runtime integration is needed under sustained
+  contention (see [Alternatives](#alternatives)).
 
 ## Implementation History
 
-(To be filled as implementation progresses.)
+- 2026-03-05: Initial KEP draft.
+- 2026-11-09: Updated design to use `currentBorrowing + k * decayedBorrowing`,
+  score-only history, and `LessThanInitialShare` current-share tie protection.
 
 ## Drawbacks
 
-- **Two DRS strategies are more for users to learn.** Mitigated by
-scenario-based documentation.
-- **Warm-up period.** The store is seeded from current borrowing, but
-reaching steady state still takes 1-2 half-lives.
-- **More state in hierarchical cohorts.** One EMA per resource at every
-Cohort node — the price of giving the inner cohort levels memory too.
+- Adds a second DRS strategy and three configuration parameters under
+  `fairSharing.historicalBorrowing` for administrators to understand.
+- Periodic status writes add API server traffic proportional to the number of
+  `ClusterQueue`s and `Cohort`s with active or decaying borrowing history.
 
 ## Alternatives
 
-- **Keep DRS as it is.** Status quo. Doesn't fix the missing memory.
-- **Weighted-sum aggregation** (`Σ resourceWeight(r) × historicalBorrowing(r)`).
-Needs admin-set weights and changes how scoring works. Could be added
-later if there's demand.
-- **Build separate infrastructure for historical borrowing.** Rejected —
-~500-800 lines of duplicated code vs ~200 with strategy delegation.
-- **Extend KEP-4136 to cover cohorts.** Would only affect admission
-ordering, not preemption targeting.
-- **Rely only on KEP-9876's `minAdmitDuration`, with no predictive guard.**
-Simpler, but `minAdmitDuration` doesn't know anything about workload
-size: a small workload that barely moves the score gets the same
-protection window as a large workload that would cause an immediate
-flip. The predictive guard (introduced here) scales with workload size;
-`minAdmitDuration` (from KEP-9876) sits underneath as a hard floor. See
-[Control-theory perspective](#control-theory-perspective).
-- **Decay only at CQ leaves and add up the tree on read.** Cheaper — no
-per-Cohort EMA state — but a sub-cohort that drains its CQs goes back to
-score 0 right away. That's the same gap at the cohort level that this
-KEP exists to fix at the CQ level.
-
+1. **Replace current borrowing with pure EMA plus an admission entry penalty.**
+   An earlier draft replaced `currentBorrowing` with `decayedBorrowing` and
+   added an entry penalty (`alpha * deltaBorrowing`) on admission. With a `5m`
+   sampling interval and `24h` half-life (`alpha ≈ 0.0024`), new borrowing was
+   scaled down by ~400x until the next sampling tick, allowing a queue to
+   admit large bursts before its score moved. It also prevented simulated
+   victim removal from lowering `TargetNewShare` during preemption (`S2-a`
+   collapsed into `S2-b`) and required a separate entry-penalty ledger across
+   the cohort hierarchy. Using `currentBorrowing + k * decayedBorrowing` avoids
+   all three issues.
+2. **Use `max(currentBorrowing, decayedBorrowing)`.** A `max` fold only raises
+   a queue's score when its current borrowing is below its decayed average.
+   Once a heavy past borrower resumes borrowing at its previous level, `max`
+   gives it the exact same score as a brand-new borrower at that level, so the
+   new borrower cannot catch up.
+3. **Predictive preemption projection (`preemptionProjectionHorizon`) and a
+   hard dependency on `minAdmitDuration` (KEP-9876).** Needed under the pure-EMA
+   model because `S2-a` collapsed into `S2-b` and caused two contending queues
+   to preempt each other every two sampling intervals. With
+   `currentBorrowing + k * decayedBorrowing` and the current-share guard on
+   `LessThanInitialShare`, history alone never triggers `S2-b` preemption
+   between equal current borrowers. Can be revisited for Beta if user feedback
+   shows a need for horizon-based damping.
+4. **Decay only at `ClusterQueue` leaves and sum up the tree on read.** Avoids
+   per-`Cohort` status persistence, but a sub-`Cohort` that drains one child
+   `ClusterQueue` and shifts bursts to a sibling `ClusterQueue` would lose its
+   cohort-level history if the first queue is deleted or reconfigured.
+5. **Extend Admission Fair Sharing (KEP-4136) to cohorts.** Admission Fair
+   Sharing decays total usage rather than borrowing above quota and only orders
+   admissions, leaving cohort-level preemption targeting unaware of history.

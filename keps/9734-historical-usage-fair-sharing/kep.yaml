@@ -1,25 +1,20 @@
-title: Historical Usage Fair Sharing
+title: Historical Borrowing Fair Sharing
 kep-number: 9734
 authors:
   - "@mukund"
-status: draft
+status: implementable
 creation-date: 2026-03-05
 reviewers:
   - "@mimowo"
-  - "@gabesaba"
+  - "@pbundyra"
+  - "@apullo777"
 approvers:
   - "@mimowo"
-  - "@gabesaba"
+  - "@sohankunkerkar"
   - "@tenzen-y"
 see-also:
-  - "KEP-1714"
-  - "KEP-4136"
-  - "KEP-9876"
-
-# Other KEPs this KEP requires to function. KEP-9876 introduces the
-# `minAdmitDuration` field this KEP relies on as a hard preemption floor.
-requires:
-  - "KEP-9876"
+  - "/keps/79-hierarchical-cohorts"
+  - "/keps/1714-fair-sharing"
 
 # The target maturity stage in the current dev cycle for this KEP.
 stage: alpha
@@ -27,12 +22,16 @@ stage: alpha
 # The most recent milestone for which work toward delivery of this KEP has been
 # done. This can be the current (upcoming) milestone, if it is being actively
 # worked on.
-latest-milestone: "v0.17"
+latest-milestone: "v0.21"
 
 # The milestone at which this feature was, or is targeted to be, at each stage.
 milestone:
-  alpha: "v0.17"
+  alpha: "v0.21"
 
 # The following PRR answers are required at alpha release
 # List the feature gate name and the components for which it must be enabled
+feature-gates:
+  - name: HistoricalBorrowingFairSharing
+    components:
+      - kueue-controller-manager
 disable-supported: true
