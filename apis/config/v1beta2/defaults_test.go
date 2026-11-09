@@ -698,40 +698,6 @@ func TestSetDefaults_Configuration(t *testing.T) {
 				WaitForPodsReady: defaultWaitForPodsReady,
 			},
 		},
-		"resources.transformations strategy": {
-			original: &Configuration{
-				InternalCertManagement: &InternalCertManagement{
-					Enable: new(false),
-				},
-				Resources: &Resources{
-					Transformations: []ResourceTransformation{
-						{Input: corev1.ResourceCPU},
-						{Input: corev1.ResourceMemory, Strategy: new(Replace)},
-						{Input: corev1.ResourceEphemeralStorage, Strategy: new(ResourceTransformationStrategy(""))},
-					},
-				},
-			},
-			want: &Configuration{
-				Namespace:         new(DefaultNamespace),
-				ControllerManager: defaultCtrlManagerConfigurationSpec,
-				InternalCertManagement: &InternalCertManagement{
-					Enable: new(false),
-				},
-				ClientConnection:             defaultClientConnection,
-				Integrations:                 defaultIntegrations,
-				MultiKueue:                   defaultMultiKueue,
-				ManagedJobsNamespaceSelector: defaultManagedJobsNamespaceSelector,
-				Resources: &Resources{
-					Transformations: []ResourceTransformation{
-						{Input: corev1.ResourceCPU, Strategy: new(DefaultResourceTransformationStrategy)},
-						{Input: corev1.ResourceMemory, Strategy: new(Replace)},
-						{Input: corev1.ResourceEphemeralStorage, Strategy: new(DefaultResourceTransformationStrategy)},
-					},
-				},
-				VisibilityServer: defaultVisibilityServer,
-				WaitForPodsReady: defaultWaitForPodsReady,
-			},
-		},
 		"defaulting fairSharing.historicalBorrowing": {
 			original: &Configuration{
 				InternalCertManagement: &InternalCertManagement{
@@ -793,6 +759,40 @@ func TestSetDefaults_Configuration(t *testing.T) {
 				WaitForPodsReady:             defaultWaitForPodsReady,
 			},
 		},
+		"resources.transformations strategy": {
+			original: &Configuration{
+				InternalCertManagement: &InternalCertManagement{
+					Enable: new(false),
+				},
+				Resources: &Resources{
+					Transformations: []ResourceTransformation{
+						{Input: corev1.ResourceCPU},
+						{Input: corev1.ResourceMemory, Strategy: new(Replace)},
+						{Input: corev1.ResourceEphemeralStorage, Strategy: new(ResourceTransformationStrategy(""))},
+					},
+				},
+			},
+			want: &Configuration{
+				Namespace:         new(DefaultNamespace),
+				ControllerManager: defaultCtrlManagerConfigurationSpec,
+				InternalCertManagement: &InternalCertManagement{
+					Enable: new(false),
+				},
+				ClientConnection:             defaultClientConnection,
+				Integrations:                 defaultIntegrations,
+				MultiKueue:                   defaultMultiKueue,
+				ManagedJobsNamespaceSelector: defaultManagedJobsNamespaceSelector,
+				Resources: &Resources{
+					Transformations: []ResourceTransformation{
+						{Input: corev1.ResourceCPU, Strategy: new(DefaultResourceTransformationStrategy)},
+						{Input: corev1.ResourceMemory, Strategy: new(Replace)},
+						{Input: corev1.ResourceEphemeralStorage, Strategy: new(DefaultResourceTransformationStrategy)},
+					},
+				},
+				VisibilityServer: defaultVisibilityServer,
+				WaitForPodsReady: defaultWaitForPodsReady,
+			},
+		},
 	}
 
 	for name, tc := range testCases {
@@ -804,6 +804,7 @@ func TestSetDefaults_Configuration(t *testing.T) {
 		})
 	}
 }
+
 func TestSetDefaults_ConfigurationMetricsAccessControl(t *testing.T) {
 	cases := map[string]struct {
 		gate bool

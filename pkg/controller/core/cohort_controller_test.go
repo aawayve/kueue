@@ -594,6 +594,15 @@ func TestCohortReconcilerFilters(t *testing.T) {
 			new:  utiltestingapi.MakeCohort("cohort").FairWeight(resource.MustParse("2")).Obj(),
 			want: true,
 		},
+		"updating status.fairSharing.historicalBorrowingStatus returns true": {
+			old: utiltestingapi.MakeCohort("cohort").Obj(),
+			new: func() *kueue.Cohort {
+				c := utiltestingapi.MakeCohort("cohort").Obj()
+				c.Status.FairSharing = hbStatus("5", time.Now())
+				return c
+			}(),
+			want: true,
+		},
 		"updating status.effectiveQuotas with DynamicQuotaOrchestration enabled returns true": {
 			featureGates: map[featuregate.Feature]bool{features.DynamicQuotaOrchestration: true},
 			old: utiltestingapi.MakeCohort("cohort").ResourceGroup(
@@ -631,15 +640,6 @@ func TestCohortReconcilerFilters(t *testing.T) {
 				return c
 			}(),
 			want: false,
-		},
-		"updating status.fairSharing.historicalBorrowingStatus returns true": {
-			old: utiltestingapi.MakeCohort("cohort").Obj(),
-			new: func() *kueue.Cohort {
-				c := utiltestingapi.MakeCohort("cohort").Obj()
-				c.Status.FairSharing = hbStatus("5", time.Now())
-				return c
-			}(),
-			want: true,
 		},
 	}
 	for name, tc := range cases {

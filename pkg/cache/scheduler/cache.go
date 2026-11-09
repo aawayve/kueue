@@ -170,6 +170,7 @@ type Cache struct {
 	workloadInfoOptions    []workload.InfoOption
 	fairSharingEnabled     bool
 	admissionFairSharing   *config.AdmissionFairSharing
+	hb                     historicalBorrowingState
 	resourceMetricsEnabled bool
 	resourceFormatter      *resources.ResourceFormatter
 	// Tracks Workload's ClusterQueue assignment throughout its presence in the cache, which is when they reserve quota (`QuotaReserved=True`).
@@ -193,7 +194,6 @@ type Cache struct {
 
 	podTracker       *podtracker.Tracker
 	simulatorFactory simulator.Factory
-	hb               historicalBorrowingState
 
 	// initialSync tracks the event sources that fill this cache, so the
 	// scheduler can wait until they have processed their initial lists.

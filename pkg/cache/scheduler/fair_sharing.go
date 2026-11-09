@@ -45,17 +45,17 @@ type dominantResourceShareNode interface {
 // DRS contains the DominantResourceShare for some
 // node, with convenence methods for precise comparison.
 type DRS struct {
-	fairWeight      float64
-	unweightedRatio float64
-	// currentRatio is unweightedRatio without the HistoricalBorrowing term.
-	currentRatio     float64
+	fairWeight       float64
+	unweightedRatio  float64
 	dominantResource corev1.ResourceName
-	// borrowing tracks whether the node currently uses more than its quota on
-	// any resource. Remembered borrowing (HistoricalBorrowing strategy) only
-	// raises unweightedRatio and never sets it.
+	// borrowing tracks whether the node's current usage
+	// exceeds its quota for any resource.
 	borrowing bool
-	// borrowedFRs records the FlavorResources the node currently borrows on.
+	// borrowedFRs records which FlavorResources the node is
+	// currently borrowing on.
 	borrowedFRs []resources.FlavorResource
+	// currentRatio is unweightedRatio without the HistoricalBorrowing term.
+	currentRatio float64
 }
 
 // NegativeDRS is used as a starting point for comparisons.
@@ -65,14 +65,12 @@ func NegativeDRS() DRS {
 
 // IsZero returns whether the DRS unweighted ratio is 0, which is also the
 // case for a node borrowing only what its Cohort has nothing lendable for.
-// Under the HistoricalBorrowing strategy the unweighted ratio also accounts for
-// remembered borrowing, so IsZero can be false even when current usage is below
-// quota.
 func (d DRS) IsZero() bool {
 	return d.unweightedRatio == 0
 }
 
-// IsBorrowing returns whether the node currently borrows on any resource.
+// IsBorrowing returns whether the node's current usage exceeds
+// its quota for any resource.
 func (d DRS) IsBorrowing() bool {
 	return d.borrowing
 }
@@ -92,13 +90,6 @@ func (d DRS) IsBorrowingOn(requestedFRs resources.FlavorResourceQuantities) bool
 // FlavorResource present in frs.
 func (d DRS) IsBorrowingOnAny(frs sets.Set[resources.FlavorResource]) bool {
 	return slices.ContainsFunc(d.borrowedFRs, frs.Has)
-}
-
-// WithoutHistory returns the share from current borrowing alone, leaving out
-// the HistoricalBorrowing term. It equals d when the node has no history.
-func (d DRS) WithoutHistory() DRS {
-	d.unweightedRatio = d.currentRatio
-	return d
 }
 
 func (d DRS) isWeightZero() bool {

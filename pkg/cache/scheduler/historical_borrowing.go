@@ -41,6 +41,13 @@ const historicalBorrowingEpsilon = 1e-3
 // API unit, kept when the EMA is persisted.
 const historicalBorrowingScale = 9
 
+// WithoutHistory returns the share from current borrowing alone, leaving out
+// the HistoricalBorrowing term. It equals d when the node has no history.
+func (d DRS) WithoutHistory() DRS {
+	d.unweightedRatio = d.currentRatio
+	return d
+}
+
 func borrowingAlphaRate(elapsedSeconds, halfLifeSeconds float64) float64 {
 	if halfLifeSeconds == 0 {
 		return 0
