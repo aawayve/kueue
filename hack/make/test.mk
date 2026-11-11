@@ -350,6 +350,8 @@ test-e2e-baseline: setup-e2e-env kueuectl run-test-e2e-baseline-$(E2E_KIND_VERSI
 #     KIND_CLUSTER_NAME=hb-e2e E2E_KIND_VERSION=kindest/node:v1.36.4
 .PHONY: test-e2e-hb-viz
 test-e2e-hb-viz: GINKGO_ARGS = --timeout=2h
+# More procs saturate an 8-CPU Colima VM and skew admission throughput, which changes the charts.
+test-e2e-hb-viz: E2E_NPROCS := 4
 test-e2e-hb-viz: kind-image-build setup-e2e-env run-test-e2e-hb-viz-$(E2E_KIND_VERSION:kindest/node:v%=%) ## Run the historical borrowing visualization demo (writes an HTML chart to ARTIFACTS).
 
 .PHONY: test-tas-e2e-baseline

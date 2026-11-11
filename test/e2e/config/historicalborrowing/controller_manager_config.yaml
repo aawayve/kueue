@@ -19,9 +19,11 @@ fairSharing:
     borrowingHalfLifeTime: 10s
     borrowingSamplingInterval: 1s
     borrowingHistoryWeight: 4.0
+# Specs run in parallel and 1s sampling patches every ClusterQueue and Cohort
+# status each second; lower limits throttle admission and skew the charts.
 clientConnection:
-  qps: 50
-  burst: 100
+  qps: 500
+  burst: 1000
 integrations:
   frameworks:
   - "batch/job"

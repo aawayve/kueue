@@ -6,7 +6,7 @@
 # Baseline specs that assert history-driven behavior are expected to fail.
 #
 # FOCUS selects the specs (default: the ClusterQueue recency spec, ~1 minute
-# per run); FOCUS= runs all of them (~9 minutes per run).
+# per run); FOCUS= runs all of them (~2.5 minutes per run).
 #
 # Needs the cluster from `make test-e2e-hb-viz E2E_MODE=dev` (see the comment on
 # that target in hack/make/test.mk for macOS/Colima setup and known issues) and
@@ -38,7 +38,7 @@ deploy_config() {
 }
 
 run_suite() {
-  bin/ginkgo run --focus="$FOCUS" --timeout=30m -v ./test/e2e/singlecluster/historicalborrowing/... 2>&1 | tee "$1.log"
+  bin/ginkgo run --procs=4 --focus="$FOCUS" --timeout=30m -v ./test/e2e/singlecluster/historicalborrowing/... 2>&1 | tee "$1.log"
 }
 
 trap 'echo "=== restoring $CONFIG ==="; deploy_config < "$CONFIG"' EXIT
