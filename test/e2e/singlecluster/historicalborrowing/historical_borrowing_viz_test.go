@@ -365,13 +365,13 @@ var _ = ginkgo.Describe("Historical Borrowing visualization", ginkgo.Label("feat
 		phase2 := envDuration("HBC_PHASE2_SECONDS", 40*time.Second)
 
 		const (
-			rootCohort = "hbc-root"
+			rootCohort  = "hbc-root"
 			deptACohort = "hbc-dept-a"
 			deptBCohort = "hbc-dept-b"
-			flavorName = "hbc-default"
-			cqA1Name   = "hbc-a1"
-			cqA2Name   = "hbc-a2"
-			cqB1Name   = "hbc-b1"
+			flavorName  = "hbc-default"
+			cqA1Name    = "hbc-a1"
+			cqA2Name    = "hbc-a2"
+			cqB1Name    = "hbc-b1"
 		)
 
 		ns := behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "hb-cohort-")
@@ -1366,37 +1366,50 @@ const phaseLine = {
     c.moveTo(px, a.top);
     c.lineTo(px, a.bottom);
     c.stroke();
+    c.fillStyle = '#666';
+    c.fillText('phase 1', a.left + 4, a.top + 12);
+    c.fillText('phase 2', px + 4, a.top + 12);
     c.restore();
   }
 };
-function mk(id, title, series) {
+function mk(id, title, yLabel, note, series) {
   new Chart(document.getElementById(id), {
     type: 'line',
     data: { labels: labels, datasets: series },
     options: {
       responsive: true,
       interaction: { intersect: false, mode: 'index' },
-      plugins: { title: { display: true, text: title } },
-      scales: { x: { title: { display: true, text: 'seconds' } } }
+      plugins: {
+        title: { display: true, text: title, font: { size: 15 } },
+        subtitle: { display: true, text: note, padding: { bottom: 8 } }
+      },
+      scales: {
+        x: { title: { display: true, text: 'time since test start (seconds)' } },
+        y: { title: { display: true, text: yLabel }, beginAtZero: true }
+      }
     },
     plugins: [phaseLine]
   });
 }
-mk('cohortHist', 'Cohort-level historical borrowing (decayed EMA, cpu cores — 0 in phase 1!)', [
+mk('cohortHist', 'Remembered borrowing per sub-cohort (Cohort historical borrowing)', 'CPU cores',
+  'Stays at 0 in phase 1: a1 borrowing from its sibling a2 inside dept-a does not count against dept-a in the root Cohort.', [
   { label: 'Cohort hbci-dept-a', data: DATA.map(d => d.aCohortHist), borderColor: '#d62728', ...pt },
   { label: 'Cohort hbci-dept-b', data: DATA.map(d => d.bCohortHist), borderColor: '#1f77b4', ...pt }
 ]);
-mk('cqHist', 'ClusterQueue-level historical borrowing (decayed EMA, cpu cores)', [
+mk('cqHist', 'Remembered borrowing per ClusterQueue (ClusterQueue historical borrowing)', 'CPU cores',
+  'Decaying average of CPU each queue borrowed beyond its own quota. Ranks queues inside the same sub-cohort; higher = penalized.', [
   { label: 'CQ hbci-a1 (200m nominal, borrows internally in phase 1)', data: DATA.map(d => d.a1Hist), borderColor: '#d62728', ...pt },
   { label: 'CQ hbci-a2 (1000m nominal, joins phase 2)', data: DATA.map(d => d.a2Hist), borderColor: '#ff7f0e', ...pt },
   { label: 'CQ hbci-b1 (1200m nominal, joins phase 2)', data: DATA.map(d => d.b1Hist), borderColor: '#1f77b4', ...pt }
 ]);
-mk('res', 'Instantaneous reserving workloads per ClusterQueue', [
+mk('res', 'Admitted jobs per ClusterQueue (what each queue actually gets)', 'running jobs (0.2 CPU each)',
+  '18 jobs fill the whole root Cohort (3.6 CPU). This is the outcome the other charts explain.', [
   { label: 'CQ hbci-a1', data: DATA.map(d => d.a1Reserving), borderColor: '#d62728', ...pt },
   { label: 'CQ hbci-a2', data: DATA.map(d => d.a2Reserving), borderColor: '#ff7f0e', ...pt },
   { label: 'CQ hbci-b1', data: DATA.map(d => d.b1Reserving), borderColor: '#1f77b4', ...pt }
 ]);
-mk('cum', 'Cumulative usage (cpu-seconds)', [
+mk('cum', 'Total CPU consumed since the test started (cumulative usage)', 'CPU-seconds',
+  'Running total of admitted jobs × 0.2 CPU × time, measured by the test (not reported by Kueue).', [
   { label: 'Cohort hbci-dept-a (a1+a2)', data: DATA.map(d => d.aCum), borderColor: '#d62728', ...pt },
   { label: 'Cohort hbci-dept-b (b1)', data: DATA.map(d => d.bCum), borderColor: '#1f77b4', ...pt },
   { label: 'CQ hbci-a1', data: DATA.map(d => d.a1Cum), borderColor: '#d62728', borderDash: [4, 4], ...pt },
@@ -1449,35 +1462,48 @@ const phaseLine = {
     c.moveTo(px, a.top);
     c.lineTo(px, a.bottom);
     c.stroke();
+    c.fillStyle = '#666';
+    c.fillText('phase 1', a.left + 4, a.top + 12);
+    c.fillText('phase 2', px + 4, a.top + 12);
     c.restore();
   }
 };
-function mk(id, title, series) {
+function mk(id, title, yLabel, note, series) {
   new Chart(document.getElementById(id), {
     type: 'line',
     data: { labels: labels, datasets: series },
     options: {
       responsive: true,
       interaction: { intersect: false, mode: 'index' },
-      plugins: { title: { display: true, text: title } },
-      scales: { x: { title: { display: true, text: 'seconds' } } }
+      plugins: {
+        title: { display: true, text: title, font: { size: 15 } },
+        subtitle: { display: true, text: note, padding: { bottom: 8 } }
+      },
+      scales: {
+        x: { title: { display: true, text: 'time since test start (seconds)' } },
+        y: { title: { display: true, text: yLabel }, beginAtZero: true }
+      }
     },
     plugins: [phaseLine]
   });
 }
-mk('cohortHist', 'Cohort-level historical borrowing (decayed EMA, cpu cores)', [
+mk('cohortHist', 'Remembered borrowing per sub-cohort (Cohort historical borrowing)', 'CPU cores',
+  'Decaying average of CPU the whole sub-cohort borrowed from the root Cohort. Higher = penalized against the peer sub-cohort.', [
   { label: 'Cohort hbcw-dept-a (weight=2)', data: DATA.map(d => d.aCohortHist), borderColor: '#1f77b4', ...pt },
   { label: 'Cohort hbcw-dept-b (weight=1)', data: DATA.map(d => d.bCohortHist), borderColor: '#d62728', ...pt }
 ]);
-mk('cohortShare', 'Cohort-level weighted share (divided by Cohort fairSharing.weight)', [
+mk('cohortShare', 'Sub-cohort fair-sharing score (Cohort weighted share)', 'score (per-mille of lendable CPU)',
+  'Effective borrowing ÷ lendable CPU × 1000 ÷ fairSharing.weight, so weight 2 holds twice the borrowing at the same score. Lower is admitted first.', [
   { label: 'Cohort hbcw-dept-a (weight=2)', data: DATA.map(d => d.aCohortShare), borderColor: '#1f77b4', ...pt },
   { label: 'Cohort hbcw-dept-b (weight=1)', data: DATA.map(d => d.bCohortShare), borderColor: '#d62728', ...pt }
 ]);
-mk('res', 'Instantaneous reserving workloads per Sub-Cohort', [
+mk('res', 'Admitted jobs per sub-cohort (what each sub-cohort actually gets)', 'running jobs (0.2 CPU each)',
+  '12 jobs fill the whole root Cohort (2.4 CPU). In phase 2 the weight-2 sub-cohort should settle at about twice the other.', [
   { label: 'Cohort hbcw-dept-a (weight=2)', data: DATA.map(d => d.aReserving), borderColor: '#1f77b4', ...pt },
   { label: 'Cohort hbcw-dept-b (weight=1)', data: DATA.map(d => d.bReserving), borderColor: '#d62728', ...pt }
 ]);
-mk('cum', 'Cumulative usage per Sub-Cohort (cpu-seconds)', [
+mk('cum', 'Total CPU consumed since the test started, per sub-cohort (cumulative usage)', 'CPU-seconds',
+  'Running total of admitted jobs × 0.2 CPU × time, measured by the test (not reported by Kueue).', [
   { label: 'Cohort hbcw-dept-a (weight=2)', data: DATA.map(d => d.aCum), borderColor: '#1f77b4', ...pt },
   { label: 'Cohort hbcw-dept-b (weight=1)', data: DATA.map(d => d.bCum), borderColor: '#d62728', ...pt }
 ]);
@@ -1527,37 +1553,50 @@ const phaseLine = {
     c.moveTo(px, a.top);
     c.lineTo(px, a.bottom);
     c.stroke();
+    c.fillStyle = '#666';
+    c.fillText('phase 1', a.left + 4, a.top + 12);
+    c.fillText('phase 2', px + 4, a.top + 12);
     c.restore();
   }
 };
-function mk(id, title, series) {
+function mk(id, title, yLabel, note, series) {
   new Chart(document.getElementById(id), {
     type: 'line',
     data: { labels: labels, datasets: series },
     options: {
       responsive: true,
       interaction: { intersect: false, mode: 'index' },
-      plugins: { title: { display: true, text: title } },
-      scales: { x: { title: { display: true, text: 'seconds' } } }
+      plugins: {
+        title: { display: true, text: title, font: { size: 15 } },
+        subtitle: { display: true, text: note, padding: { bottom: 8 } }
+      },
+      scales: {
+        x: { title: { display: true, text: 'time since test start (seconds)' } },
+        y: { title: { display: true, text: yLabel }, beginAtZero: true }
+      }
     },
     plugins: [phaseLine]
   });
 }
-mk('cohortHist', 'Cohort-level historical borrowing (decayed EMA, cpu cores)', [
+mk('cohortHist', 'Remembered borrowing per sub-cohort (Cohort historical borrowing)', 'CPU cores',
+  'Decaying average of CPU the whole sub-cohort borrowed from the root Cohort. Higher = penalized against the peer sub-cohort.', [
   { label: 'Cohort hbch-dept-a', data: DATA.map(d => d.aCohortHist), borderColor: '#d62728', ...pt },
   { label: 'Cohort hbch-dept-b', data: DATA.map(d => d.bCohortHist), borderColor: '#1f77b4', ...pt }
 ]);
-mk('cqHist', 'ClusterQueue-level historical borrowing (decayed EMA, cpu cores)', [
+mk('cqHist', 'Remembered borrowing per ClusterQueue (ClusterQueue historical borrowing)', 'CPU cores',
+  'Decaying average of CPU each queue borrowed beyond its own quota. Ranks queues inside the same sub-cohort; higher = penalized.', [
   { label: 'CQ hbch-a1 (phase 1+2)', data: DATA.map(d => d.a1Hist), borderColor: '#d62728', ...pt },
   { label: 'CQ hbch-a2 (phase 2 fresh sibling)', data: DATA.map(d => d.a2Hist), borderColor: '#ff7f0e', ...pt },
   { label: 'CQ hbch-b1 (phase 2 peer cohort)', data: DATA.map(d => d.b1Hist), borderColor: '#1f77b4', ...pt }
 ]);
-mk('res', 'Instantaneous reserving workloads per ClusterQueue', [
+mk('res', 'Admitted jobs per ClusterQueue (what each queue actually gets)', 'running jobs (0.2 CPU each)',
+  '12 jobs fill the whole root Cohort (2.4 CPU). This is the outcome the other charts explain.', [
   { label: 'CQ hbch-a1', data: DATA.map(d => d.a1Reserving), borderColor: '#d62728', ...pt },
   { label: 'CQ hbch-a2', data: DATA.map(d => d.a2Reserving), borderColor: '#ff7f0e', ...pt },
   { label: 'CQ hbch-b1', data: DATA.map(d => d.b1Reserving), borderColor: '#1f77b4', ...pt }
 ]);
-mk('cum', 'Cumulative usage per ClusterQueue (cpu-seconds)', [
+mk('cum', 'Total CPU consumed since the test started, per ClusterQueue (cumulative usage)', 'CPU-seconds',
+  'Running total of admitted jobs × 0.2 CPU × time, measured by the test (not reported by Kueue).', [
   { label: 'CQ hbch-a1', data: DATA.map(d => d.a1Cum), borderColor: '#d62728', ...pt },
   { label: 'CQ hbch-a2', data: DATA.map(d => d.a2Cum), borderColor: '#ff7f0e', ...pt },
   { label: 'CQ hbch-b1', data: DATA.map(d => d.bCum), borderColor: '#1f77b4', ...pt }
@@ -1610,41 +1649,55 @@ const phaseLine = {
     c.moveTo(px, a.top);
     c.lineTo(px, a.bottom);
     c.stroke();
+    c.fillStyle = '#666';
+    c.fillText('phase 1', a.left + 4, a.top + 12);
+    c.fillText('phase 2', px + 4, a.top + 12);
     c.restore();
   }
 };
-function mk(id, title, series) {
+function mk(id, title, yLabel, note, series) {
   new Chart(document.getElementById(id), {
     type: 'line',
     data: { labels: labels, datasets: series },
     options: {
       responsive: true,
       interaction: { intersect: false, mode: 'index' },
-      plugins: { title: { display: true, text: title } },
-      scales: { x: { title: { display: true, text: 'seconds' } } }
+      plugins: {
+        title: { display: true, text: title, font: { size: 15 } },
+        subtitle: { display: true, text: note, padding: { bottom: 8 } }
+      },
+      scales: {
+        x: { title: { display: true, text: 'time since test start (seconds)' } },
+        y: { title: { display: true, text: yLabel }, beginAtZero: true }
+      }
     },
     plugins: [phaseLine]
   });
 }
-mk('cohortHist', 'Cohort-level historical borrowing (decayed EMA, cpu cores)', [
+mk('cohortHist', 'Remembered borrowing per sub-cohort (Cohort historical borrowing)', 'CPU cores',
+  'Decaying average of CPU the whole sub-cohort borrowed from the root Cohort. Higher = penalized against the peer sub-cohort.', [
   { label: 'Cohort hbc-dept-a', data: DATA.map(d => d.aCohortHist), borderColor: '#d62728', ...pt },
   { label: 'Cohort hbc-dept-b', data: DATA.map(d => d.bCohortHist), borderColor: '#1f77b4', ...pt }
 ]);
-mk('cqHist', 'ClusterQueue-level historical borrowing (decayed EMA, cpu cores)', [
+mk('cqHist', 'Remembered borrowing per ClusterQueue (ClusterQueue historical borrowing)', 'CPU cores',
+  'Decaying average of CPU each queue borrowed beyond its own quota. Ranks queues inside the same sub-cohort; higher = penalized.', [
   { label: 'CQ hbc-a1 (phase 1)', data: DATA.map(d => d.a1Hist), borderColor: '#ff7f0e', ...pt },
   { label: 'CQ hbc-a2 (phase 2)', data: DATA.map(d => d.a2Hist), borderColor: '#d62728', ...pt },
   { label: 'CQ hbc-b1 (phase 2)', data: DATA.map(d => d.b1Hist), borderColor: '#1f77b4', ...pt }
 ]);
-mk('cohortShare', 'Cohort-level weighted share (lower wins admission)', [
+mk('cohortShare', 'Sub-cohort fair-sharing score (Cohort weighted share)', 'score (per-mille of lendable CPU)',
+  '(current borrowing + k × remembered borrowing) ÷ lendable CPU × 1000. The sub-cohort with the lower score is admitted first.', [
   { label: 'Cohort hbc-dept-a', data: DATA.map(d => d.aCohortShare), borderColor: '#d62728', ...pt },
   { label: 'Cohort hbc-dept-b', data: DATA.map(d => d.bCohortShare), borderColor: '#1f77b4', ...pt }
 ]);
-mk('res', 'Instantaneous reserving workloads per ClusterQueue', [
+mk('res', 'Admitted jobs per ClusterQueue (what each queue actually gets)', 'running jobs (0.2 CPU each)',
+  '12 jobs fill the whole root Cohort (2.4 CPU). This is the outcome the other charts explain.', [
   { label: 'CQ hbc-a1', data: DATA.map(d => d.a1Reserving), borderColor: '#ff7f0e', ...pt },
   { label: 'CQ hbc-a2', data: DATA.map(d => d.a2Reserving), borderColor: '#d62728', ...pt },
   { label: 'CQ hbc-b1', data: DATA.map(d => d.b1Reserving), borderColor: '#1f77b4', ...pt }
 ]);
-mk('cum', 'Cumulative usage (cpu-seconds)', [
+mk('cum', 'Total CPU consumed since the test started (cumulative usage)', 'CPU-seconds',
+  'Running total of admitted jobs × 0.2 CPU × time, measured by the test (not reported by Kueue).', [
   { label: 'Cohort hbc-dept-a (total)', data: DATA.map(d => d.aCum), borderColor: '#d62728', ...pt },
   { label: 'CQ hbc-a2 (phase 2 sibling)', data: DATA.map(d => d.a2Cum), borderColor: '#ff7f0e', borderDash: [4, 4], ...pt },
   { label: 'Cohort hbc-dept-b (hbc-b1)', data: DATA.map(d => d.bCum), borderColor: '#1f77b4', ...pt }
@@ -1685,7 +1738,7 @@ const phaseLines = {
   id: 'phaseLines',
   afterDraw(chart) {
     const c = chart.ctx, a = chart.chartArea;
-    PHASES.forEach(p => {
+    PHASES.forEach((p, i) => {
       const idx = labels.findIndex(l => Number(l) >= p);
       if (idx < 0) return;
       const px = chart.scales.x.getPixelForValue(idx);
@@ -1696,36 +1749,49 @@ const phaseLines = {
       c.moveTo(px, a.top);
       c.lineTo(px, a.bottom);
       c.stroke();
+      c.fillStyle = '#666';
+      if (i === 0) c.fillText('phase 1', a.left + 4, a.top + 12);
+      c.fillText('phase ' + (i + 2), px + 4, a.top + 12);
       c.restore();
     });
   }
 };
-function mk(id, title, series) {
+function mk(id, title, yLabel, note, series) {
   new Chart(document.getElementById(id), {
     type: 'line',
     data: { labels: labels, datasets: series },
     options: {
       responsive: true,
       interaction: { intersect: false, mode: 'index' },
-      plugins: { title: { display: true, text: title } },
-      scales: { x: { title: { display: true, text: 'seconds' } } }
+      plugins: {
+        title: { display: true, text: title, font: { size: 15 } },
+        subtitle: { display: true, text: note, padding: { bottom: 8 } }
+      },
+      scales: {
+        x: { title: { display: true, text: 'time since test start (seconds)' } },
+        y: { title: { display: true, text: yLabel }, beginAtZero: true }
+      }
     },
     plugins: [phaseLines]
   });
 }
-mk('cohortHist', 'Cohort-level historical borrowing (decayed EMA, cpu cores)', [
+mk('cohortHist', 'Remembered borrowing per sub-cohort (Cohort historical borrowing)', 'CPU cores',
+  'Decaying average of CPU the whole sub-cohort borrowed from the root Cohort. Higher = penalized against the peer sub-cohort.', [
   { label: 'Cohort hbcr-dept-a', data: DATA.map(d => d.aCohortHist), borderColor: '#d62728', ...pt },
   { label: 'Cohort hbcr-dept-b', data: DATA.map(d => d.bCohortHist), borderColor: '#1f77b4', ...pt }
 ]);
-mk('cohortShare', 'Cohort-level weighted share (lower wins admission)', [
+mk('cohortShare', 'Sub-cohort fair-sharing score (Cohort weighted share)', 'score (per-mille of lendable CPU)',
+  '(current borrowing + k × remembered borrowing) ÷ lendable CPU × 1000. The sub-cohort with the lower score is admitted first.', [
   { label: 'Cohort hbcr-dept-a', data: DATA.map(d => d.aCohortShare), borderColor: '#d62728', ...pt },
   { label: 'Cohort hbcr-dept-b', data: DATA.map(d => d.bCohortShare), borderColor: '#1f77b4', ...pt }
 ]);
-mk('res', 'Total reserving workloads per sub-cohort (a1+a2 vs b1+b2)', [
+mk('res', 'Admitted jobs per sub-cohort (what each sub-cohort actually gets)', 'running jobs (0.2 CPU each)',
+  'a1+a2 vs b1+b2. 12 jobs fill the whole root Cohort (2.4 CPU). This is the outcome the other charts explain.', [
   { label: 'Cohort hbcr-dept-a (a1+a2)', data: DATA.map(d => d.aReserving), borderColor: '#d62728', ...pt },
   { label: 'Cohort hbcr-dept-b (b1+b2)', data: DATA.map(d => d.bReserving), borderColor: '#1f77b4', ...pt }
 ]);
-mk('cum', 'Cumulative usage per sub-cohort (cpu-seconds)', [
+mk('cum', 'Total CPU consumed since the test started, per sub-cohort (cumulative usage)', 'CPU-seconds',
+  'Running total of admitted jobs × 0.2 CPU × time, measured by the test (not reported by Kueue).', [
   { label: 'Cohort hbcr-dept-a', data: DATA.map(d => d.aCum), borderColor: '#d62728', ...pt },
   { label: 'Cohort hbcr-dept-b', data: DATA.map(d => d.bCum), borderColor: '#1f77b4', ...pt }
 ]);
@@ -1826,9 +1892,14 @@ stops. In phase 3 (right of the second line) both compete. By then team-a's
 history has decayed for a whole phase while team-b's is fresh, so team-b carries
 the larger remembered borrowing and team-a is favored for the contested capacity
 at first.</p>
-<div class="chart"><canvas id="hist"></canvas></div>
+<p><b>Compare with plain fair sharing:</b> without historical borrowing, the score
+only looks at current borrowing. At the start of phase 3 both teams borrow the same
+amount, so plain fair sharing would split the 12 job slots 6/6 right away. In the
+first chart, team-a instead takes most slots until team-b's remembered borrowing
+decays, and then the split evens out.</p>
 <div class="chart"><canvas id="res"></canvas></div>
 <div class="chart"><canvas id="share"></canvas></div>
+<div class="chart"><canvas id="hist"></canvas></div>
 <div class="chart"><canvas id="cum"></canvas></div>
 <script>
 const DATA = __DATA__;
@@ -1839,7 +1910,7 @@ const phaseLines = {
   id: 'phaseLines',
   afterDraw(chart) {
     const c = chart.ctx, a = chart.chartArea;
-    PHASES.forEach(p => {
+    PHASES.forEach((p, i) => {
       const idx = labels.findIndex(l => Number(l) >= p);
       if (idx < 0) return;
       const px = chart.scales.x.getPixelForValue(idx);
@@ -1850,36 +1921,49 @@ const phaseLines = {
       c.moveTo(px, a.top);
       c.lineTo(px, a.bottom);
       c.stroke();
+      c.fillStyle = '#666';
+      if (i === 0) c.fillText('phase 1', a.left + 4, a.top + 12);
+      c.fillText('phase ' + (i + 2), px + 4, a.top + 12);
       c.restore();
     });
   }
 };
-function mk(id, title, series) {
+function mk(id, title, yLabel, note, series) {
   new Chart(document.getElementById(id), {
     type: 'line',
     data: { labels: labels, datasets: series },
     options: {
       responsive: true,
       interaction: { intersect: false, mode: 'index' },
-      plugins: { title: { display: true, text: title } },
-      scales: { x: { title: { display: true, text: 'seconds' } } }
+      plugins: {
+        title: { display: true, text: title, font: { size: 15 } },
+        subtitle: { display: true, text: note, padding: { bottom: 8 } }
+      },
+      scales: {
+        x: { title: { display: true, text: 'time since test start (seconds)' } },
+        y: { title: { display: true, text: yLabel }, beginAtZero: true }
+      }
     },
     plugins: [phaseLines]
   });
 }
-mk('hist', 'Historical borrowing (decayed EMA, cpu cores)', [
+mk('hist', 'Remembered borrowing per ClusterQueue (historical borrowing)', 'CPU cores',
+  'Decaying average of CPU each queue borrowed beyond its own quota; halves every borrowingHalfLifeTime once borrowing stops.', [
   { label: 'team-a', data: DATA.map(d => d.aHist), borderColor: '#d62728', ...pt },
   { label: 'team-b', data: DATA.map(d => d.bHist), borderColor: '#1f77b4', ...pt }
 ]);
-mk('res', 'Instantaneous reserving workloads', [
+mk('res', 'Admitted jobs per ClusterQueue (what each queue actually gets)', 'running jobs (0.2 CPU each)',
+  '12 jobs fill the whole Cohort (2.4 CPU). This is the outcome the other charts explain.', [
   { label: 'team-a', data: DATA.map(d => d.aReserving), borderColor: '#d62728', ...pt },
   { label: 'team-b', data: DATA.map(d => d.bReserving), borderColor: '#1f77b4', ...pt }
 ]);
-mk('share', 'Weighted share (lower wins admission)', [
+mk('share', 'Fair-sharing score that orders admission (ClusterQueue weighted share)', 'score (per-mille of lendable CPU)',
+  '(current borrowing + k × remembered borrowing) ÷ lendable CPU × 1000. The queue with the lower score is admitted first.', [
   { label: 'team-a', data: DATA.map(d => d.aShare), borderColor: '#d62728', ...pt },
   { label: 'team-b', data: DATA.map(d => d.bShare), borderColor: '#1f77b4', ...pt }
 ]);
-mk('cum', 'Cumulative usage (cpu-seconds)', [
+mk('cum', 'Total CPU consumed since the test started (cumulative usage)', 'CPU-seconds',
+  'Running total of admitted jobs × 0.2 CPU × time, measured by the test (not reported by Kueue).', [
   { label: 'team-a', data: DATA.map(d => d.aCum), borderColor: '#d62728', ...pt },
   { label: 'team-b', data: DATA.map(d => d.bCum), borderColor: '#1f77b4', ...pt }
 ]);
@@ -1931,34 +2015,47 @@ const phaseLine = {
     c.moveTo(px, a.top);
     c.lineTo(px, a.bottom);
     c.stroke();
+    c.fillStyle = '#666';
+    c.fillText('phase 1', a.left + 4, a.top + 12);
+    c.fillText('phase 2', px + 4, a.top + 12);
     c.restore();
   }
 };
-function mk(id, title, series) {
+function mk(id, title, yLabel, note, series) {
   new Chart(document.getElementById(id), {
     type: 'line',
     data: { labels: labels, datasets: series },
     options: {
       responsive: true,
       interaction: { intersect: false, mode: 'index' },
-      plugins: { title: { display: true, text: title } },
-      scales: { x: { title: { display: true, text: 'seconds' } } }
+      plugins: {
+        title: { display: true, text: title, font: { size: 15 } },
+        subtitle: { display: true, text: note, padding: { bottom: 8 } }
+      },
+      scales: {
+        x: { title: { display: true, text: 'time since test start (seconds)' } },
+        y: { title: { display: true, text: yLabel }, beginAtZero: true }
+      }
     },
     plugins: [phaseLine]
   });
 }
-mk('cum', 'Cumulative usage (cpu-seconds) - equal lines would mean long-term fair', [
+mk('cum', 'Total CPU consumed since the test started (cumulative usage)', 'CPU-seconds',
+  'If history repaid the head start the two lines would meet; they stay apart.', [
   { label: 'hb-a', data: DATA.map(d => d.aCum), borderColor: '#d62728', ...pt },
   { label: 'hb-b', data: DATA.map(d => d.bCum), borderColor: '#1f77b4', ...pt }
 ]);
-mk('gap', 'Cumulative usage gap hb-a - hb-b (cpu-seconds); stays > 0 = head start never repaid', [
+mk('gap', 'Head start of hb-a over hb-b (cumulative usage of hb-a minus hb-b)', 'CPU-seconds',
+  'Grows while hb-a runs alone, then flattens instead of returning to 0: decayed history does not repay past borrowing.', [
   { label: 'gap', data: DATA.map(d => d.aCum - d.bCum), borderColor: '#9467bd', ...pt }
 ]);
-mk('res', 'Instantaneous reserving workloads', [
+mk('res', 'Admitted jobs per ClusterQueue (what each queue actually gets)', 'running jobs (0.2 CPU each)',
+  '12 jobs fill the whole Cohort (2.4 CPU). This is the outcome the other charts explain.', [
   { label: 'hb-a', data: DATA.map(d => d.aReserving), borderColor: '#d62728', ...pt },
   { label: 'hb-b', data: DATA.map(d => d.bReserving), borderColor: '#1f77b4', ...pt }
 ]);
-mk('share', 'Weighted share (lower wins admission)', [
+mk('share', 'Fair-sharing score that orders admission (ClusterQueue weighted share)', 'score (per-mille of lendable CPU)',
+  '(current borrowing + k × remembered borrowing) ÷ lendable CPU × 1000. The queue with the lower score is admitted first.', [
   { label: 'hb-a', data: DATA.map(d => d.aShare), borderColor: '#d62728', ...pt },
   { label: 'hb-b', data: DATA.map(d => d.bShare), borderColor: '#1f77b4', ...pt }
 ]);
@@ -2009,40 +2106,53 @@ const warmupLine = {
     c.moveTo(px, a.top);
     c.lineTo(px, a.bottom);
     c.stroke();
+    c.fillStyle = '#666';
+    c.fillText('warm-up: hb-a alone', a.left + 4, a.top + 12);
+    c.fillText('hb-b joins', px + 4, a.top + 12);
     c.restore();
   }
 };
-function mk(id, title, series) {
+function mk(id, title, yLabel, note, series) {
   new Chart(document.getElementById(id), {
     type: 'line',
     data: { labels: labels, datasets: series },
     options: {
       responsive: true,
       interaction: { intersect: false, mode: 'index' },
-      plugins: { title: { display: true, text: title } },
-      scales: { x: { title: { display: true, text: 'seconds' } } }
+      plugins: {
+        title: { display: true, text: title, font: { size: 15 } },
+        subtitle: { display: true, text: note, padding: { bottom: 8 } }
+      },
+      scales: {
+        x: { title: { display: true, text: 'time since test start (seconds)' } },
+        y: { title: { display: true, text: yLabel }, beginAtZero: true }
+      }
     },
     plugins: [warmupLine]
   });
 }
-mk('hist', 'Historical borrowing (decayed EMA, cpu cores)', [
+mk('hist', 'Remembered borrowing per ClusterQueue (historical borrowing)', 'CPU cores',
+  'Decaying average of CPU each queue borrowed beyond its own quota; halves every borrowingHalfLifeTime once borrowing stops.', [
   { label: 'hb-a', data: DATA.map(d => d.aHist), borderColor: '#d62728', ...pt },
   { label: 'hb-b', data: DATA.map(d => d.bHist), borderColor: '#1f77b4', ...pt }
 ]);
 // Effective borrowing feeding the DRS score, reconstructed from the weighted
 // share (share = effectiveBorrowing/lendable*1000, where effectiveBorrowing =
 // currentBorrowing + k * EMA). Dashed overlay is the raw EMA for comparison.
-mk('eff', 'Effective borrowing feeding DRS = current + k * EMA (cpu cores)', [
+mk('eff', 'Borrowing used for the score = current borrowing + k × remembered borrowing', 'CPU cores',
+  'Solid: effective borrowing reconstructed from the weighted share. Dashed: remembered borrowing alone (k = 4 in the e2e config).', [
   { label: 'hb-a (DRS)', data: DATA.map(d => d.aShare / 1000 * LENDABLE), borderColor: '#d62728', ...pt },
   { label: 'hb-b (DRS)', data: DATA.map(d => d.bShare / 1000 * LENDABLE), borderColor: '#1f77b4', ...pt },
   { label: 'hb-a (EMA)', data: DATA.map(d => d.aHist), borderColor: '#d62728', borderDash: [4, 4], ...pt },
   { label: 'hb-b (EMA)', data: DATA.map(d => d.bHist), borderColor: '#1f77b4', borderDash: [4, 4], ...pt }
 ]);
-mk('res', 'Instantaneous reserving workloads', [
+mk('res', 'Admitted jobs per ClusterQueue (what each queue actually gets)', 'running jobs (0.2 CPU each)',
+  '12 jobs fill the whole Cohort (2.4 CPU). This is the outcome the other charts explain.', [
   { label: 'hb-a', data: DATA.map(d => d.aReserving), borderColor: '#d62728', ...pt },
   { label: 'hb-b', data: DATA.map(d => d.bReserving), borderColor: '#1f77b4', ...pt }
 ]);
-mk('share', 'Weighted share (drives prioritization; lower wins admission)', [
+mk('share', 'Fair-sharing score that orders admission (ClusterQueue weighted share)', 'score (per-mille of lendable CPU)',
+  '(current borrowing + k × remembered borrowing) ÷ lendable CPU × 1000. The queue with the lower score is admitted first.', [
   { label: 'hb-a', data: DATA.map(d => d.aShare), borderColor: '#d62728', ...pt },
   { label: 'hb-b', data: DATA.map(d => d.bShare), borderColor: '#1f77b4', ...pt }
 ]);
