@@ -348,6 +348,626 @@ var _ = ginkgo.Describe("Historical Borrowing visualization", ginkgo.Label("feat
 		gomega.Expect(atCompete.BHist).To(gomega.BeNumerically(">", atCompete.AHist),
 			"expected team-b's fresher history to exceed team-a's decayed history at the start of competition")
 	})
+
+	// This case shows Cohort-level historical borrowing across sibling
+	// ClusterQueues in a sub-cohort (Story 3 in KEP-9734).
+	// Hierarchy:
+	//   hbc-root (2 CPU)
+	//   ├── hbc-dept-a (0 CPU): hbc-a1 (100m), hbc-a2 (100m)
+	//   └── hbc-dept-b (0 CPU): hbc-b1 (200m)
+	// In phase 1, only hbc-a1 bursts, accumulating historical borrowing on both
+	// hbc-a1 and its parent Cohort hbc-dept-a. In phase 2, hbc-a1 stops
+	// completely and hbc-a2 (which has zero history of its own) competes against
+	// hbc-b1. Because hbc-dept-a carries the cohort-level historical borrowing
+	// penalty, hbc-b1 is prioritized over hbc-a2 until hbc-dept-a's history decays.
+	ginkgo.It("penalizes a sibling ClusterQueue via parent Cohort historical borrowing after a sub-cohort burst", func() {
+		phase1 := envDuration("HBC_PHASE1_SECONDS", 20*time.Second)
+		phase2 := envDuration("HBC_PHASE2_SECONDS", 40*time.Second)
+
+		const (
+			rootCohort = "hbc-root"
+			deptACohort = "hbc-dept-a"
+			deptBCohort = "hbc-dept-b"
+			flavorName = "hbc-default"
+			cqA1Name   = "hbc-a1"
+			cqA2Name   = "hbc-a2"
+			cqB1Name   = "hbc-b1"
+		)
+
+		ns := behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "hb-cohort-")
+		ginkgo.DeferCleanup(func() {
+			_ = behavioral.DeleteNamespace(ctx, k8sClient, ns)
+		})
+
+		flavor := utiltestingapi.MakeResourceFlavor(flavorName).Obj()
+		gomega.Expect(k8sClient.Create(ctx, flavor)).To(gomega.Succeed())
+
+		root := utiltestingapi.MakeCohort(rootCohort).
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas(flavorName).Resource(corev1.ResourceCPU, cohortCPU).Obj()).
+			Obj()
+		deptA := utiltestingapi.MakeCohort(deptACohort).Parent(kueue.CohortReference(rootCohort)).Obj()
+		deptB := utiltestingapi.MakeCohort(deptBCohort).Parent(kueue.CohortReference(rootCohort)).Obj()
+		gomega.Expect(k8sClient.Create(ctx, root)).To(gomega.Succeed())
+		gomega.Expect(k8sClient.Create(ctx, deptA)).To(gomega.Succeed())
+		gomega.Expect(k8sClient.Create(ctx, deptB)).To(gomega.Succeed())
+
+		cqA1 := newCQNamedWithQuota(cqA1Name, deptACohort, flavorName, "100m")
+		cqA2 := newCQNamedWithQuota(cqA2Name, deptACohort, flavorName, "100m")
+		cqB1 := newCQNamedWithQuota(cqB1Name, deptBCohort, flavorName, "200m")
+		gomega.Expect(k8sClient.Create(ctx, cqA1)).To(gomega.Succeed())
+		gomega.Expect(k8sClient.Create(ctx, cqA2)).To(gomega.Succeed())
+		gomega.Expect(k8sClient.Create(ctx, cqB1)).To(gomega.Succeed())
+		behavioral.ExpectClusterQueuesToBeActive(ctx, k8sClient, cqA1, cqA2, cqB1)
+
+		for _, name := range []string{cqA1Name, cqA2Name, cqB1Name} {
+			lq := utiltestingapi.MakeLocalQueue(name, ns.Name).ClusterQueue(name).Obj()
+			gomega.Expect(k8sClient.Create(ctx, lq)).To(gomega.Succeed())
+		}
+
+		ginkgo.DeferCleanup(func() {
+			bg := context.Background()
+			for _, o := range []client.Object{cqA1, cqA2, cqB1, deptA, deptB, root, flavor} {
+				_ = k8sClient.Delete(bg, o, client.PropagationPolicy(metav1.DeletePropagationBackground))
+			}
+		})
+
+		start := time.Now()
+		phase1End := start.Add(phase1)
+		deadline := start.Add(phase1 + phase2)
+
+		var (
+			samples []cohortSample
+			mu      sync.Mutex
+			wg      sync.WaitGroup
+		)
+
+		ginkgo.By(fmt.Sprintf("phase1=%s (hbc-a1 bursts in hbc-dept-a), phase2=%s (hbc-a2 vs hbc-b1)", phase1, phase2))
+
+		wg.Add(1)
+		go pollCohortStatus(&wg, start, deadline, &samples, &mu, deptACohort, deptBCohort, cqA1Name, cqA2Name, cqB1Name, "")
+
+		for i := 0; i < slotsPerQueue; i++ {
+			wg.Add(1)
+			go runWorker(&wg, cqA1Name, ns.Name, start, phase1End) // phase 1: hbc-a1 bursts alone
+			wg.Add(1)
+			go runWorker(&wg, cqA2Name, ns.Name, phase1End, deadline) // phase 2: fresh sibling hbc-a2
+			wg.Add(1)
+			go runWorker(&wg, cqB1Name, ns.Name, phase1End, deadline) // phase 2: peer cohort hbc-b1
+		}
+
+		wg.Wait()
+
+		path, err := writeCohortHandoffHTML(samples, phase1.Seconds())
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(samples).NotTo(gomega.BeEmpty())
+
+		var atHandoff *cohortSample
+		for i := range samples {
+			if samples[i].T >= phase1.Seconds() {
+				atHandoff = &samples[i]
+				break
+			}
+		}
+		gomega.Expect(atHandoff).NotTo(gomega.BeNil())
+		last := samples[len(samples)-1]
+		ginkgo.GinkgoLogr.Info("cohort handoff result",
+			"path", path, "samples", len(samples),
+			"aCohortHistAtHandoff", atHandoff.ACohortHist,
+			"bCohortHistAtHandoff", atHandoff.BCohortHist,
+			"aCohortShareAtHandoff", atHandoff.ACohortShare,
+			"bCohortShareAtHandoff", atHandoff.BCohortShare,
+			"a2CumCPUSeconds", last.A2CumCPU,
+			"bCumCPUSeconds", last.BCumCPU)
+
+		gomega.Expect(atHandoff.ACohortHist).To(gomega.BeNumerically(">", atHandoff.BCohortHist),
+			"expected hbc-dept-a Cohort to carry remembered borrowing into phase 2")
+		gomega.Expect(last.BCumCPU).To(gomega.BeNumerically(">", last.A2CumCPU),
+			"expected hbc-b1 to receive more capacity than fresh sibling hbc-a2 because parent Cohort hbc-dept-a is penalized")
+	})
+
+	// This case shows recency-weighted Historical Borrowing between two
+	// multi-queue sub-cohorts (hbcr-dept-a vs hbcr-dept-b).
+	// Phase 1: hbcr-dept-a (queues a1 + a2) bursts alone.
+	// Phase 2: hbcr-dept-b (queues b1 + b2) bursts alone while hbcr-dept-a decays.
+	// Phase 3: all four queues across both sub-cohorts compete; hbcr-dept-b has
+	// the fresher cohort-level history, so hbcr-dept-a is favored first.
+	ginkgo.It("is recency-weighted across sibling Cohorts: dept-a bursts, then dept-b bursts, then both sub-cohorts compete", func() {
+		p1 := envDuration("HBCR_PHASE1_SECONDS", 20*time.Second)
+		p2 := envDuration("HBCR_PHASE2_SECONDS", 20*time.Second)
+		p3 := envDuration("HBCR_PHASE3_SECONDS", 20*time.Second)
+
+		const (
+			rootCohort  = "hbcr-root"
+			deptACohort = "hbcr-dept-a"
+			deptBCohort = "hbcr-dept-b"
+			flavorName  = "hbcr-default"
+			cqA1Name    = "hbcr-a1"
+			cqA2Name    = "hbcr-a2"
+			cqB1Name    = "hbcr-b1"
+			cqB2Name    = "hbcr-b2"
+		)
+
+		ns := behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "hb-crec-")
+		ginkgo.DeferCleanup(func() {
+			_ = behavioral.DeleteNamespace(ctx, k8sClient, ns)
+		})
+
+		flavor := utiltestingapi.MakeResourceFlavor(flavorName).Obj()
+		gomega.Expect(k8sClient.Create(ctx, flavor)).To(gomega.Succeed())
+
+		root := utiltestingapi.MakeCohort(rootCohort).
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas(flavorName).Resource(corev1.ResourceCPU, cohortCPU).Obj()).
+			Obj()
+		deptA := utiltestingapi.MakeCohort(deptACohort).Parent(kueue.CohortReference(rootCohort)).Obj()
+		deptB := utiltestingapi.MakeCohort(deptBCohort).Parent(kueue.CohortReference(rootCohort)).Obj()
+		gomega.Expect(k8sClient.Create(ctx, root)).To(gomega.Succeed())
+		gomega.Expect(k8sClient.Create(ctx, deptA)).To(gomega.Succeed())
+		gomega.Expect(k8sClient.Create(ctx, deptB)).To(gomega.Succeed())
+
+		cqA1 := newCQNamedWithQuota(cqA1Name, deptACohort, flavorName, "100m")
+		cqA2 := newCQNamedWithQuota(cqA2Name, deptACohort, flavorName, "100m")
+		cqB1 := newCQNamedWithQuota(cqB1Name, deptBCohort, flavorName, "100m")
+		cqB2 := newCQNamedWithQuota(cqB2Name, deptBCohort, flavorName, "100m")
+		gomega.Expect(k8sClient.Create(ctx, cqA1)).To(gomega.Succeed())
+		gomega.Expect(k8sClient.Create(ctx, cqA2)).To(gomega.Succeed())
+		gomega.Expect(k8sClient.Create(ctx, cqB1)).To(gomega.Succeed())
+		gomega.Expect(k8sClient.Create(ctx, cqB2)).To(gomega.Succeed())
+		behavioral.ExpectClusterQueuesToBeActive(ctx, k8sClient, cqA1, cqA2, cqB1, cqB2)
+
+		for _, name := range []string{cqA1Name, cqA2Name, cqB1Name, cqB2Name} {
+			lq := utiltestingapi.MakeLocalQueue(name, ns.Name).ClusterQueue(name).Obj()
+			gomega.Expect(k8sClient.Create(ctx, lq)).To(gomega.Succeed())
+		}
+
+		ginkgo.DeferCleanup(func() {
+			bg := context.Background()
+			for _, o := range []client.Object{cqA1, cqA2, cqB1, cqB2, deptA, deptB, root, flavor} {
+				_ = k8sClient.Delete(bg, o, client.PropagationPolicy(metav1.DeletePropagationBackground))
+			}
+		})
+
+		start := time.Now()
+		p1End := start.Add(p1)
+		p2End := start.Add(p1 + p2)
+		deadline := start.Add(p1 + p2 + p3)
+
+		var (
+			samples []cohortSample
+			mu      sync.Mutex
+			wg      sync.WaitGroup
+		)
+
+		ginkgo.By(fmt.Sprintf("phase1=%s (dept-a alone), phase2=%s (dept-b alone), phase3=%s (both sub-cohorts compete)", p1, p2, p3))
+
+		wg.Add(1)
+		go pollCohortStatus(&wg, start, deadline, &samples, &mu, deptACohort, deptBCohort, cqA1Name, cqA2Name, cqB1Name, cqB2Name)
+
+		perQueueSlots := slotsPerQueue / 2
+		for i := 0; i < perQueueSlots; i++ {
+			// Phase 1: dept-a (a1 + a2)
+			wg.Add(1)
+			go runWorker(&wg, cqA1Name, ns.Name, start, p1End)
+			wg.Add(1)
+			go runWorker(&wg, cqA2Name, ns.Name, start, p1End)
+			// Phase 2: dept-b (b1 + b2)
+			wg.Add(1)
+			go runWorker(&wg, cqB1Name, ns.Name, p1End, p2End)
+			wg.Add(1)
+			go runWorker(&wg, cqB2Name, ns.Name, p1End, p2End)
+			// Phase 3: both sub-cohorts compete
+			wg.Add(1)
+			go runWorker(&wg, cqA1Name, ns.Name, p2End, deadline)
+			wg.Add(1)
+			go runWorker(&wg, cqA2Name, ns.Name, p2End, deadline)
+			wg.Add(1)
+			go runWorker(&wg, cqB1Name, ns.Name, p2End, deadline)
+			wg.Add(1)
+			go runWorker(&wg, cqB2Name, ns.Name, p2End, deadline)
+		}
+
+		wg.Wait()
+
+		path, err := writeCohortRecencyHTML(samples, p1.Seconds(), (p1 + p2).Seconds())
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(samples).NotTo(gomega.BeEmpty())
+
+		var atCompete *cohortSample
+		for i := range samples {
+			if samples[i].T >= (p1 + p2).Seconds() {
+				atCompete = &samples[i]
+				break
+			}
+		}
+		gomega.Expect(atCompete).NotTo(gomega.BeNil())
+		ginkgo.GinkgoLogr.Info("cohort recency result at compete start",
+			"path", path, "samples", len(samples),
+			"aCohortHist", atCompete.ACohortHist, "bCohortHist", atCompete.BCohortHist,
+			"aCohortShare", atCompete.ACohortShare, "bCohortShare", atCompete.BCohortShare)
+
+		gomega.Expect(atCompete.BCohortHist).To(gomega.BeNumerically(">", atCompete.ACohortHist),
+			"expected dept-b Cohort's fresher history to exceed dept-a Cohort's decayed history at the start of competition")
+	})
+
+	// This case shows two-level (inter-Cohort + intra-Cohort) historical borrowing
+	// operating simultaneously:
+	//   hbch-root (2 CPU)
+	//   ├── hbch-dept-a (0 CPU): hbch-a1 (100m), hbch-a2 (100m)
+	//   └── hbch-dept-b (0 CPU): hbch-b1 (200m)
+	// In phase 1, only hbch-a1 bursts, building history on both CQ hbch-a1 and
+	// Cohort hbch-dept-a. In phase 2, all three queues (hbch-a1, hbch-a2, and
+	// hbch-b1) demand continuously:
+	//   - Inter-cohort: hbch-dept-b (0 history) beats hbch-dept-a (high history),
+	//     so hbch-b1 gets the largest share of capacity in phase 2.
+	//   - Intra-cohort: within hbch-dept-a, fresh sibling hbch-a2 (0 history)
+	//     beats heavy past borrower hbch-a1 (high history), so in phase 2
+	//     cumulative usage follows hbch-b1 > hbch-a2 > hbch-a1.
+	ginkgo.It("ranks both inter-cohort and intra-cohort queues simultaneously: b1 > a2 > a1 after a1 bursts", func() {
+		phase1 := envDuration("HBCH_PHASE1_SECONDS", 20*time.Second)
+		phase2 := envDuration("HBCH_PHASE2_SECONDS", 40*time.Second)
+
+		const (
+			rootCohort  = "hbch-root"
+			deptACohort = "hbch-dept-a"
+			deptBCohort = "hbch-dept-b"
+			flavorName  = "hbch-default"
+			cqA1Name    = "hbch-a1"
+			cqA2Name    = "hbch-a2"
+			cqB1Name    = "hbch-b1"
+		)
+
+		ns := behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "hb-chier-")
+		ginkgo.DeferCleanup(func() {
+			_ = behavioral.DeleteNamespace(ctx, k8sClient, ns)
+		})
+
+		flavor := utiltestingapi.MakeResourceFlavor(flavorName).Obj()
+		gomega.Expect(k8sClient.Create(ctx, flavor)).To(gomega.Succeed())
+
+		root := utiltestingapi.MakeCohort(rootCohort).
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas(flavorName).Resource(corev1.ResourceCPU, cohortCPU).Obj()).
+			Obj()
+		deptA := utiltestingapi.MakeCohort(deptACohort).Parent(kueue.CohortReference(rootCohort)).Obj()
+		deptB := utiltestingapi.MakeCohort(deptBCohort).Parent(kueue.CohortReference(rootCohort)).Obj()
+		gomega.Expect(k8sClient.Create(ctx, root)).To(gomega.Succeed())
+		gomega.Expect(k8sClient.Create(ctx, deptA)).To(gomega.Succeed())
+		gomega.Expect(k8sClient.Create(ctx, deptB)).To(gomega.Succeed())
+
+		cqA1 := newCQNamedWithQuota(cqA1Name, deptACohort, flavorName, "100m")
+		cqA2 := newCQNamedWithQuota(cqA2Name, deptACohort, flavorName, "100m")
+		cqB1 := newCQNamedWithQuota(cqB1Name, deptBCohort, flavorName, "200m")
+		gomega.Expect(k8sClient.Create(ctx, cqA1)).To(gomega.Succeed())
+		gomega.Expect(k8sClient.Create(ctx, cqA2)).To(gomega.Succeed())
+		gomega.Expect(k8sClient.Create(ctx, cqB1)).To(gomega.Succeed())
+		behavioral.ExpectClusterQueuesToBeActive(ctx, k8sClient, cqA1, cqA2, cqB1)
+
+		for _, name := range []string{cqA1Name, cqA2Name, cqB1Name} {
+			lq := utiltestingapi.MakeLocalQueue(name, ns.Name).ClusterQueue(name).Obj()
+			gomega.Expect(k8sClient.Create(ctx, lq)).To(gomega.Succeed())
+		}
+
+		ginkgo.DeferCleanup(func() {
+			bg := context.Background()
+			for _, o := range []client.Object{cqA1, cqA2, cqB1, deptA, deptB, root, flavor} {
+				_ = k8sClient.Delete(bg, o, client.PropagationPolicy(metav1.DeletePropagationBackground))
+			}
+		})
+
+		start := time.Now()
+		phase1End := start.Add(phase1)
+		deadline := start.Add(phase1 + phase2)
+
+		var (
+			samples []cohortSample
+			mu      sync.Mutex
+			wg      sync.WaitGroup
+		)
+
+		ginkgo.By(fmt.Sprintf("phase1=%s (hbch-a1 alone), phase2=%s (hbch-a1, hbch-a2, and hbch-b1 all compete)", phase1, phase2))
+
+		wg.Add(1)
+		go pollCohortStatus(&wg, start, deadline, &samples, &mu, deptACohort, deptBCohort, cqA1Name, cqA2Name, cqB1Name, "")
+
+		perDeptASlots := slotsPerQueue / 2
+		for i := 0; i < perDeptASlots; i++ {
+			// hbch-a1 runs across both phases (6 workers in phase 1 + 6 extra in phase 1 = 12 in phase 1, 6 in phase 2)
+			wg.Add(1)
+			go runWorker(&wg, cqA1Name, ns.Name, start, deadline)
+			wg.Add(1)
+			go runWorker(&wg, cqA1Name, ns.Name, start, phase1End)
+			// hbch-a2 joins in phase 2 (6 workers)
+			wg.Add(1)
+			go runWorker(&wg, cqA2Name, ns.Name, phase1End, deadline)
+		}
+		for i := 0; i < slotsPerQueue; i++ {
+			// hbch-b1 joins in phase 2 (12 workers)
+			wg.Add(1)
+			go runWorker(&wg, cqB1Name, ns.Name, phase1End, deadline)
+		}
+
+		wg.Wait()
+
+		path, err := writeCohortHierarchyHTML(samples, phase1.Seconds())
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(samples).NotTo(gomega.BeEmpty())
+
+		var atP1End *cohortSample
+		for i := range samples {
+			if samples[i].T >= phase1.Seconds() {
+				atP1End = &samples[i]
+				break
+			}
+		}
+		gomega.Expect(atP1End).NotTo(gomega.BeNil())
+		last := samples[len(samples)-1]
+		a1Phase2 := last.A1CumCPU - atP1End.A1CumCPU
+		a2Phase2 := last.A2CumCPU - atP1End.A2CumCPU
+		b1Phase2 := last.BCumCPU - atP1End.BCumCPU
+
+		ginkgo.GinkgoLogr.Info("two-level hierarchy result in phase 2",
+			"path", path, "samples", len(samples),
+			"b1Phase2CPUSeconds", b1Phase2,
+			"a2Phase2CPUSeconds", a2Phase2,
+			"a1Phase2CPUSeconds", a1Phase2)
+
+		gomega.Expect(b1Phase2).To(gomega.BeNumerically(">", a2Phase2),
+			"expected inter-cohort priority: hbch-b1 (in fresh dept-b) > hbch-a2 (in penalized dept-a)")
+		gomega.Expect(a2Phase2).To(gomega.BeNumerically(">", a1Phase2),
+			"expected intra-cohort priority: fresh sibling hbch-a2 > past borrower hbch-a1 within dept-a")
+	})
+
+	// This case verifies Cohort subtree-quota isolation:
+	//   hbci-root (1200m)
+	//   ├── hbci-dept-a (0m own, 1200m subtree): hbci-a1 (200m), hbci-a2 (1000m)
+	//   └── hbci-dept-b (0m own, 1200m subtree): hbci-b1 (1200m)
+	// In phase 1, hbci-a1 runs 6 workers (6 * 200m = 1200m), borrowing 1000m
+	// purely from its idle sibling hbci-a2 inside hbci-dept-a without exceeding
+	// hbci-dept-a's 1200m subtree quota. As a result:
+	//   - CQ hbci-a1 accrues historical borrowing (> 0),
+	//   - Parent Cohort hbci-dept-a accrues ZERO historical borrowing (== 0).
+	// In phase 2, all three queues saturate the 3600m cluster pool: hbci-dept-a
+	// enters unpenalized against hbci-dept-b, while inside hbci-dept-a, hbci-a2
+	// is prioritized over hbci-a1.
+	ginkgo.It("isolates internal sub-cohort borrowing: sibling lending penalizes the CQ without penalizing the parent Cohort", func() {
+		phase1 := envDuration("HBCI_PHASE1_SECONDS", 20*time.Second)
+		phase2 := envDuration("HBCI_PHASE2_SECONDS", 40*time.Second)
+
+		const (
+			rootCohort  = "hbci-root"
+			deptACohort = "hbci-dept-a"
+			deptBCohort = "hbci-dept-b"
+			flavorName  = "hbci-default"
+			cqA1Name    = "hbci-a1"
+			cqA2Name    = "hbci-a2"
+			cqB1Name    = "hbci-b1"
+		)
+
+		ns := behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "hb-ciso-")
+		ginkgo.DeferCleanup(func() {
+			_ = behavioral.DeleteNamespace(ctx, k8sClient, ns)
+		})
+
+		flavor := utiltestingapi.MakeResourceFlavor(flavorName).Obj()
+		gomega.Expect(k8sClient.Create(ctx, flavor)).To(gomega.Succeed())
+
+		root := utiltestingapi.MakeCohort(rootCohort).
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas(flavorName).Resource(corev1.ResourceCPU, "1200m").Obj()).
+			Obj()
+		deptA := utiltestingapi.MakeCohort(deptACohort).Parent(kueue.CohortReference(rootCohort)).Obj()
+		deptB := utiltestingapi.MakeCohort(deptBCohort).Parent(kueue.CohortReference(rootCohort)).Obj()
+		gomega.Expect(k8sClient.Create(ctx, root)).To(gomega.Succeed())
+		gomega.Expect(k8sClient.Create(ctx, deptA)).To(gomega.Succeed())
+		gomega.Expect(k8sClient.Create(ctx, deptB)).To(gomega.Succeed())
+
+		cqA1 := newCQNamedWithQuota(cqA1Name, deptACohort, flavorName, "200m")
+		cqA2 := newCQNamedWithQuota(cqA2Name, deptACohort, flavorName, "1000m")
+		cqB1 := newCQNamedWithQuota(cqB1Name, deptBCohort, flavorName, "1200m")
+		gomega.Expect(k8sClient.Create(ctx, cqA1)).To(gomega.Succeed())
+		gomega.Expect(k8sClient.Create(ctx, cqA2)).To(gomega.Succeed())
+		gomega.Expect(k8sClient.Create(ctx, cqB1)).To(gomega.Succeed())
+		behavioral.ExpectClusterQueuesToBeActive(ctx, k8sClient, cqA1, cqA2, cqB1)
+
+		for _, name := range []string{cqA1Name, cqA2Name, cqB1Name} {
+			lq := utiltestingapi.MakeLocalQueue(name, ns.Name).ClusterQueue(name).Obj()
+			gomega.Expect(k8sClient.Create(ctx, lq)).To(gomega.Succeed())
+		}
+
+		ginkgo.DeferCleanup(func() {
+			bg := context.Background()
+			for _, o := range []client.Object{cqA1, cqA2, cqB1, deptA, deptB, root, flavor} {
+				_ = k8sClient.Delete(bg, o, client.PropagationPolicy(metav1.DeletePropagationBackground))
+			}
+		})
+
+		start := time.Now()
+		phase1End := start.Add(phase1)
+		deadline := start.Add(phase1 + phase2)
+
+		var (
+			samples []cohortSample
+			mu      sync.Mutex
+			wg      sync.WaitGroup
+		)
+
+		ginkgo.By(fmt.Sprintf("phase1=%s (hbci-a1 borrows 1000m internally from hbci-a2), phase2=%s (all queues saturate)", phase1, phase2))
+
+		wg.Add(1)
+		go pollCohortStatus(&wg, start, deadline, &samples, &mu, deptACohort, deptBCohort, cqA1Name, cqA2Name, cqB1Name, "")
+
+		// Phase 1: exactly 6 workers on hbci-a1 (6 * 200m = 1200m <= dept-a subtree quota).
+		for i := 0; i < 6; i++ {
+			wg.Add(1)
+			go runWorker(&wg, cqA1Name, ns.Name, start, deadline)
+		}
+		// Phase 2: additional demand on hbci-a1, hbci-a2, and hbci-b1 to saturate root.
+		for i := 0; i < 4; i++ {
+			wg.Add(1)
+			go runWorker(&wg, cqA1Name, ns.Name, phase1End, deadline)
+		}
+		for i := 0; i < 10; i++ {
+			wg.Add(1)
+			go runWorker(&wg, cqA2Name, ns.Name, phase1End, deadline)
+		}
+		for i := 0; i < slotsPerQueue; i++ {
+			wg.Add(1)
+			go runWorker(&wg, cqB1Name, ns.Name, phase1End, deadline)
+		}
+
+		wg.Wait()
+
+		path, err := writeCohortIsolationHTML(samples, phase1.Seconds())
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(samples).NotTo(gomega.BeEmpty())
+
+		var atP1End *cohortSample
+		var maxP1CohortAHist float64
+		for i := range samples {
+			if samples[i].T < phase1.Seconds()-1 {
+				if samples[i].ACohortHist > maxP1CohortAHist {
+					maxP1CohortAHist = samples[i].ACohortHist
+				}
+			}
+			if atP1End == nil && samples[i].T >= phase1.Seconds() {
+				atP1End = &samples[i]
+			}
+		}
+		gomega.Expect(atP1End).NotTo(gomega.BeNil())
+		last := samples[len(samples)-1]
+		a1Phase2 := last.A1CumCPU - atP1End.A1CumCPU
+		a2Phase2 := last.A2CumCPU - atP1End.A2CumCPU
+		aDeptPhase2 := last.ACumCPU - atP1End.ACumCPU
+		bDeptPhase2 := last.BCumCPU - atP1End.BCumCPU
+
+		ginkgo.GinkgoLogr.Info("internal sub-cohort borrowing isolation result",
+			"path", path, "samples", len(samples),
+			"a1HistAtP1End", atP1End.A1Hist,
+			"maxP1CohortAHist", maxP1CohortAHist,
+			"a1Phase2CPUSeconds", a1Phase2,
+			"a2Phase2CPUSeconds", a2Phase2,
+			"aDeptPhase2CPUSeconds", aDeptPhase2,
+			"bDeptPhase2CPUSeconds", bDeptPhase2)
+
+		gomega.Expect(atP1End.A1Hist).To(gomega.BeNumerically(">", 0.2),
+			"expected CQ hbci-a1 to accrue historical borrowing from internal sibling lending")
+		gomega.Expect(maxP1CohortAHist).To(gomega.Equal(0.0),
+			"expected parent Cohort hbci-dept-a to accrue zero historical borrowing while within subtree quota")
+		gomega.Expect(a2Phase2).To(gomega.BeNumerically(">", a1Phase2),
+			"expected sibling hbci-a2 to out-allocate penalized hbci-a1 inside hbci-dept-a in phase 2")
+	})
+
+	// This case shows Cohort fairSharing.weight interacting with Cohort-level
+	// historical borrowing:
+	//   hbcw-root (2 CPU)
+	//   ├── hbcw-dept-a (weight=2): hbcw-a1 (200m)
+	//   └── hbcw-dept-b (weight=1): hbcw-b1 (200m)
+	// In phase 1, weight-1 hbcw-dept-b borrows alone, accruing Cohort history.
+	// In phase 2, weight-2 hbcw-dept-a joins: hbcw-dept-a gets an immediate
+	// catch-up burst against penalized hbcw-dept-b and then settles around a
+	// 2:1 borrowing ratio.
+	ginkgo.It("combines Cohort fairSharing.weight with Cohort historical borrowing: weight-2 sub-cohort reclaims 2:1 share after weight-1 burst", func() {
+		phase1 := envDuration("HBCW_PHASE1_SECONDS", 20*time.Second)
+		phase2 := envDuration("HBCW_PHASE2_SECONDS", 40*time.Second)
+
+		const (
+			rootCohort  = "hbcw-root"
+			deptACohort = "hbcw-dept-a"
+			deptBCohort = "hbcw-dept-b"
+			flavorName  = "hbcw-default"
+			cqA1Name    = "hbcw-a1"
+			cqB1Name    = "hbcw-b1"
+		)
+
+		ns := behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "hb-cweight-")
+		ginkgo.DeferCleanup(func() {
+			_ = behavioral.DeleteNamespace(ctx, k8sClient, ns)
+		})
+
+		flavor := utiltestingapi.MakeResourceFlavor(flavorName).Obj()
+		gomega.Expect(k8sClient.Create(ctx, flavor)).To(gomega.Succeed())
+
+		root := utiltestingapi.MakeCohort(rootCohort).
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas(flavorName).Resource(corev1.ResourceCPU, cohortCPU).Obj()).
+			Obj()
+		deptA := utiltestingapi.MakeCohort(deptACohort).
+			Parent(kueue.CohortReference(rootCohort)).
+			FairWeight(resource.MustParse("2")).
+			Obj()
+		deptB := utiltestingapi.MakeCohort(deptBCohort).
+			Parent(kueue.CohortReference(rootCohort)).
+			FairWeight(resource.MustParse("1")).
+			Obj()
+		gomega.Expect(k8sClient.Create(ctx, root)).To(gomega.Succeed())
+		gomega.Expect(k8sClient.Create(ctx, deptA)).To(gomega.Succeed())
+		gomega.Expect(k8sClient.Create(ctx, deptB)).To(gomega.Succeed())
+
+		cqA1 := newCQNamedWithQuota(cqA1Name, deptACohort, flavorName, cqCPU)
+		cqB1 := newCQNamedWithQuota(cqB1Name, deptBCohort, flavorName, cqCPU)
+		gomega.Expect(k8sClient.Create(ctx, cqA1)).To(gomega.Succeed())
+		gomega.Expect(k8sClient.Create(ctx, cqB1)).To(gomega.Succeed())
+		behavioral.ExpectClusterQueuesToBeActive(ctx, k8sClient, cqA1, cqB1)
+
+		for _, name := range []string{cqA1Name, cqB1Name} {
+			lq := utiltestingapi.MakeLocalQueue(name, ns.Name).ClusterQueue(name).Obj()
+			gomega.Expect(k8sClient.Create(ctx, lq)).To(gomega.Succeed())
+		}
+
+		ginkgo.DeferCleanup(func() {
+			bg := context.Background()
+			for _, o := range []client.Object{cqA1, cqB1, deptA, deptB, root, flavor} {
+				_ = k8sClient.Delete(bg, o, client.PropagationPolicy(metav1.DeletePropagationBackground))
+			}
+		})
+
+		start := time.Now()
+		phase1End := start.Add(phase1)
+		deadline := start.Add(phase1 + phase2)
+
+		var (
+			samples []cohortSample
+			mu      sync.Mutex
+			wg      sync.WaitGroup
+		)
+
+		ginkgo.By(fmt.Sprintf("phase1=%s (weight-1 dept-b bursts alone), phase2=%s (weight-2 dept-a joins)", phase1, phase2))
+
+		wg.Add(1)
+		go pollCohortStatus(&wg, start, deadline, &samples, &mu, deptACohort, deptBCohort, cqA1Name, "", cqB1Name, "")
+
+		for i := 0; i < slotsPerQueue; i++ {
+			wg.Add(1)
+			go runWorker(&wg, cqB1Name, ns.Name, start, deadline)
+			wg.Add(1)
+			go runWorker(&wg, cqA1Name, ns.Name, phase1End, deadline)
+		}
+
+		wg.Wait()
+
+		path, err := writeCohortWeightsHTML(samples, phase1.Seconds())
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(samples).NotTo(gomega.BeEmpty())
+
+		var atP1End *cohortSample
+		for i := range samples {
+			if samples[i].T >= phase1.Seconds() {
+				atP1End = &samples[i]
+				break
+			}
+		}
+		gomega.Expect(atP1End).NotTo(gomega.BeNil())
+		last := samples[len(samples)-1]
+		aPhase2 := last.ACumCPU - atP1End.ACumCPU
+		bPhase2 := last.BCumCPU - atP1End.BCumCPU
+
+		ginkgo.GinkgoLogr.Info("weighted cohorts result in phase 2",
+			"path", path, "samples", len(samples),
+			"bCohortHistAtP1End", atP1End.BCohortHist,
+			"aPhase2CPUSeconds", aPhase2,
+			"bPhase2CPUSeconds", bPhase2)
+
+		gomega.Expect(atP1End.BCohortHist).To(gomega.BeNumerically(">", 0.5),
+			"expected weight-1 dept-b Cohort to carry historical borrowing into phase 2")
+		gomega.Expect(aPhase2).To(gomega.BeNumerically(">", 1.5*bPhase2),
+			"expected weight-2 dept-a Cohort to receive >1.5x capacity of penalized weight-1 dept-b in phase 2")
+	})
 })
 
 func newCQ(name string) *kueue.ClusterQueue {
@@ -355,9 +975,13 @@ func newCQ(name string) *kueue.ClusterQueue {
 }
 
 func newCQNamed(name, cohort, flavor string) *kueue.ClusterQueue {
+	return newCQNamedWithQuota(name, cohort, flavor, cqCPU)
+}
+
+func newCQNamedWithQuota(name, cohort, flavor, quota string) *kueue.ClusterQueue {
 	return utiltestingapi.MakeClusterQueue(name).
 		Cohort(kueue.CohortReference(cohort)).
-		ResourceGroup(*utiltestingapi.MakeFlavorQuotas(flavor).Resource(corev1.ResourceCPU, cqCPU).Obj()).
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas(flavor).Resource(corev1.ResourceCPU, quota).Obj()).
 		// Enable fair-sharing preemption so a queue with a higher (worse) share
 		// actively reclaims borrowed capacity from cohort peers, instead of
 		// waiting for their workloads to finish naturally.
@@ -490,6 +1114,625 @@ func readCQ(name string) (reserving int, histCPU float64, share int64) {
 	}
 	return reserving, histCPU, share
 }
+
+// cohortSample records polled Cohort-level and child ClusterQueue-level status
+// for hierarchical Cohort e2e visualizations.
+type cohortSample struct {
+	T            float64 `json:"t"`
+	A1Reserving  int     `json:"a1Reserving"`
+	A2Reserving  int     `json:"a2Reserving"`
+	B1Reserving  int     `json:"b1Reserving"`
+	B2Reserving  int     `json:"b2Reserving"`
+	AReserving   int     `json:"aReserving"`
+	BReserving   int     `json:"bReserving"`
+	A1Hist       float64 `json:"a1Hist"`
+	A2Hist       float64 `json:"a2Hist"`
+	B1Hist       float64 `json:"b1Hist"`
+	B2Hist       float64 `json:"b2Hist"`
+	ACohortHist  float64 `json:"aCohortHist"`
+	BCohortHist  float64 `json:"bCohortHist"`
+	ACohortShare int64   `json:"aCohortShare"`
+	BCohortShare int64   `json:"bCohortShare"`
+	A1CumCPU     float64 `json:"a1Cum"`
+	A2CumCPU     float64 `json:"a2Cum"`
+	ACumCPU      float64 `json:"aCum"`
+	BCumCPU      float64 `json:"bCum"`
+}
+
+func readCohort(name string) (histCPU float64, share int64) {
+	cohort := &kueue.Cohort{}
+	if err := k8sClient.Get(ctx, client.ObjectKey{Name: name}, cohort); err != nil {
+		return 0, 0
+	}
+	if fs := cohort.Status.FairSharing; fs != nil {
+		share = fs.WeightedShare
+		if hb := fs.HistoricalBorrowingStatus; hb != nil {
+			if q, ok := hb.BorrowedResources[corev1.ResourceCPU]; ok {
+				histCPU = q.AsApproximateFloat64()
+			}
+		}
+	}
+	return histCPU, share
+}
+
+func pollCohortStatus(
+	wg *sync.WaitGroup,
+	start, deadline time.Time,
+	out *[]cohortSample,
+	mu *sync.Mutex,
+	cohortA, cohortB, cqA1, cqA2, cqB1, cqB2 string,
+) {
+	defer wg.Done()
+	defer ginkgo.GinkgoRecover()
+
+	jobCores := cpuCores(jobCPU)
+	prev := start
+	var a1Cum, a2Cum, aCum, bCum float64
+
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			if now.After(deadline) {
+				return
+			}
+			a1Res, a1Hist, _ := readCQ(cqA1)
+			var a2Res int
+			var a2Hist float64
+			if cqA2 != "" {
+				a2Res, a2Hist, _ = readCQ(cqA2)
+			}
+			b1Res, b1Hist, _ := readCQ(cqB1)
+			var b2Res int
+			var b2Hist float64
+			if cqB2 != "" {
+				b2Res, b2Hist, _ = readCQ(cqB2)
+			}
+			aCohortHist, aCohortShare := readCohort(cohortA)
+			bCohortHist, bCohortShare := readCohort(cohortB)
+
+			aRes := a1Res + a2Res
+			bRes := b1Res + b2Res
+			dt := now.Sub(prev).Seconds()
+			prev = now
+			a1Cum += float64(a1Res) * jobCores * dt
+			a2Cum += float64(a2Res) * jobCores * dt
+			aCum += float64(aRes) * jobCores * dt
+			bCum += float64(bRes) * jobCores * dt
+
+			mu.Lock()
+			*out = append(*out, cohortSample{
+				T:            now.Sub(start).Seconds(),
+				A1Reserving:  a1Res,
+				A2Reserving:  a2Res,
+				B1Reserving:  b1Res,
+				B2Reserving:  b2Res,
+				AReserving:   aRes,
+				BReserving:   bRes,
+				A1Hist:       a1Hist,
+				A2Hist:       a2Hist,
+				B1Hist:       b1Hist,
+				B2Hist:       b2Hist,
+				ACohortHist:  aCohortHist,
+				BCohortHist:  bCohortHist,
+				ACohortShare: aCohortShare,
+				BCohortShare: bCohortShare,
+				A1CumCPU:     a1Cum,
+				A2CumCPU:     a2Cum,
+				ACumCPU:      aCum,
+				BCumCPU:      bCum,
+			})
+			mu.Unlock()
+		}
+	}
+}
+
+func writeCohortHandoffHTML(samples []cohortSample, phase1Seconds float64) (string, error) {
+	data, err := json.Marshal(samples)
+	if err != nil {
+		return "", err
+	}
+	html := strings.NewReplacer(
+		"__DATA__", string(data),
+		"__PHASE1__", strconv.FormatFloat(phase1Seconds, 'f', 0, 64),
+	).Replace(cohortHandoffTemplate)
+
+	dir := os.Getenv("ARTIFACTS")
+	if dir == "" {
+		dir = "."
+	}
+	path := filepath.Join(dir, "historical-borrowing-cohort-handoff.html")
+	return path, os.WriteFile(path, []byte(html), 0o644)
+}
+
+func writeCohortRecencyHTML(samples []cohortSample, p1Seconds, p2Seconds float64) (string, error) {
+	data, err := json.Marshal(samples)
+	if err != nil {
+		return "", err
+	}
+	html := strings.NewReplacer(
+		"__DATA__", string(data),
+		"__PHASES__", fmt.Sprintf("[%s,%s]",
+			strconv.FormatFloat(p1Seconds, 'f', 0, 64),
+			strconv.FormatFloat(p2Seconds, 'f', 0, 64)),
+	).Replace(cohortRecencyTemplate)
+
+	dir := os.Getenv("ARTIFACTS")
+	if dir == "" {
+		dir = "."
+	}
+	path := filepath.Join(dir, "historical-borrowing-cohort-recency.html")
+	return path, os.WriteFile(path, []byte(html), 0o644)
+}
+
+func writeCohortHierarchyHTML(samples []cohortSample, phase1Seconds float64) (string, error) {
+	data, err := json.Marshal(samples)
+	if err != nil {
+		return "", err
+	}
+	html := strings.NewReplacer(
+		"__DATA__", string(data),
+		"__PHASE1__", strconv.FormatFloat(phase1Seconds, 'f', 0, 64),
+	).Replace(cohortHierarchyTemplate)
+
+	dir := os.Getenv("ARTIFACTS")
+	if dir == "" {
+		dir = "."
+	}
+	path := filepath.Join(dir, "historical-borrowing-cohort-hierarchy.html")
+	return path, os.WriteFile(path, []byte(html), 0o644)
+}
+
+func writeCohortIsolationHTML(samples []cohortSample, phase1Seconds float64) (string, error) {
+	data, err := json.Marshal(samples)
+	if err != nil {
+		return "", err
+	}
+	html := strings.NewReplacer(
+		"__DATA__", string(data),
+		"__PHASE1__", strconv.FormatFloat(phase1Seconds, 'f', 0, 64),
+	).Replace(cohortIsolationTemplate)
+
+	dir := os.Getenv("ARTIFACTS")
+	if dir == "" {
+		dir = "."
+	}
+	path := filepath.Join(dir, "historical-borrowing-cohort-isolation.html")
+	return path, os.WriteFile(path, []byte(html), 0o644)
+}
+
+func writeCohortWeightsHTML(samples []cohortSample, phase1Seconds float64) (string, error) {
+	data, err := json.Marshal(samples)
+	if err != nil {
+		return "", err
+	}
+	html := strings.NewReplacer(
+		"__DATA__", string(data),
+		"__PHASE1__", strconv.FormatFloat(phase1Seconds, 'f', 0, 64),
+	).Replace(cohortWeightsTemplate)
+
+	dir := os.Getenv("ARTIFACTS")
+	if dir == "" {
+		dir = "."
+	}
+	path := filepath.Join(dir, "historical-borrowing-cohort-weights.html")
+	return path, os.WriteFile(path, []byte(html), 0o644)
+}
+
+const cohortIsolationTemplate = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Historical Borrowing: Internal Sub-Cohort Borrowing Isolation</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 24px; color: #222; }
+  .chart { max-width: 1000px; margin: 0 0 40px; }
+  p { max-width: 1000px; }
+</style>
+</head>
+<body>
+<h1>Internal Sub-Cohort Lending Isolation</h1>
+<p>In phase 1 (left of the dashed line), <b>hbci-a1</b> (200m quota) borrows 1000m
+purely from its idle sibling <b>hbci-a2</b> (1000m quota) inside sub-cohort
+<b>hbci-dept-a</b> (1200m subtree quota). Notice <b>hbci-a1</b> accrues CQ-level
+history while <b>hbci-dept-a</b> stays at strictly <b>0</b> Cohort-level history!
+In phase 2, all queues saturate the root cohort: <b>hbci-dept-a</b> competes on
+equal footing with <b>hbci-dept-b</b>, while inside <b>hbci-dept-a</b>,
+<b>hbci-a2</b> is prioritized over <b>hbci-a1</b>.</p>
+<div class="chart"><canvas id="cohortHist"></canvas></div>
+<div class="chart"><canvas id="cqHist"></canvas></div>
+<div class="chart"><canvas id="res"></canvas></div>
+<div class="chart"><canvas id="cum"></canvas></div>
+<script>
+const DATA = __DATA__;
+const PHASE1 = __PHASE1__;
+const labels = DATA.map(d => d.t.toFixed(0));
+const pt = { pointRadius: 0, borderWidth: 2, tension: 0.2 };
+const phaseLine = {
+  id: 'phaseLine',
+  afterDraw(chart) {
+    const idx = labels.findIndex(l => Number(l) >= PHASE1);
+    if (idx < 0) return;
+    const px = chart.scales.x.getPixelForValue(idx);
+    const c = chart.ctx, a = chart.chartArea;
+    c.save();
+    c.strokeStyle = '#888';
+    c.setLineDash([5, 5]);
+    c.beginPath();
+    c.moveTo(px, a.top);
+    c.lineTo(px, a.bottom);
+    c.stroke();
+    c.restore();
+  }
+};
+function mk(id, title, series) {
+  new Chart(document.getElementById(id), {
+    type: 'line',
+    data: { labels: labels, datasets: series },
+    options: {
+      responsive: true,
+      interaction: { intersect: false, mode: 'index' },
+      plugins: { title: { display: true, text: title } },
+      scales: { x: { title: { display: true, text: 'seconds' } } }
+    },
+    plugins: [phaseLine]
+  });
+}
+mk('cohortHist', 'Cohort-level historical borrowing (decayed EMA, cpu cores — 0 in phase 1!)', [
+  { label: 'Cohort hbci-dept-a', data: DATA.map(d => d.aCohortHist), borderColor: '#d62728', ...pt },
+  { label: 'Cohort hbci-dept-b', data: DATA.map(d => d.bCohortHist), borderColor: '#1f77b4', ...pt }
+]);
+mk('cqHist', 'ClusterQueue-level historical borrowing (decayed EMA, cpu cores)', [
+  { label: 'CQ hbci-a1 (200m nominal, borrows internally in phase 1)', data: DATA.map(d => d.a1Hist), borderColor: '#d62728', ...pt },
+  { label: 'CQ hbci-a2 (1000m nominal, joins phase 2)', data: DATA.map(d => d.a2Hist), borderColor: '#ff7f0e', ...pt },
+  { label: 'CQ hbci-b1 (1200m nominal, joins phase 2)', data: DATA.map(d => d.b1Hist), borderColor: '#1f77b4', ...pt }
+]);
+mk('res', 'Instantaneous reserving workloads per ClusterQueue', [
+  { label: 'CQ hbci-a1', data: DATA.map(d => d.a1Reserving), borderColor: '#d62728', ...pt },
+  { label: 'CQ hbci-a2', data: DATA.map(d => d.a2Reserving), borderColor: '#ff7f0e', ...pt },
+  { label: 'CQ hbci-b1', data: DATA.map(d => d.b1Reserving), borderColor: '#1f77b4', ...pt }
+]);
+mk('cum', 'Cumulative usage (cpu-seconds)', [
+  { label: 'Cohort hbci-dept-a (a1+a2)', data: DATA.map(d => d.aCum), borderColor: '#d62728', ...pt },
+  { label: 'Cohort hbci-dept-b (b1)', data: DATA.map(d => d.bCum), borderColor: '#1f77b4', ...pt },
+  { label: 'CQ hbci-a1', data: DATA.map(d => d.a1Cum), borderColor: '#d62728', borderDash: [4, 4], ...pt },
+  { label: 'CQ hbci-a2', data: DATA.map(d => d.a2Cum), borderColor: '#ff7f0e', borderDash: [4, 4], ...pt }
+]);
+</script>
+</body>
+</html>
+`
+
+const cohortWeightsTemplate = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Historical Borrowing: Weighted Sub-Cohorts (2:1)</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 24px; color: #222; }
+  .chart { max-width: 1000px; margin: 0 0 40px; }
+  p { max-width: 1000px; }
+</style>
+</head>
+<body>
+<h1>Weighted Sub-Cohorts (fairSharing.weight 2 vs 1)</h1>
+<p>In phase 1 (left of the dashed line), weight-1 sub-cohort <b>hbcw-dept-b</b>
+borrows alone, accruing Cohort-level history. In phase 2, weight-2 sub-cohort
+<b>hbcw-dept-a</b> joins: <b>hbcw-dept-a</b> receives an initial catch-up burst
+against penalized <b>hbcw-dept-b</b> and then sustains ~2x the borrowed capacity
+of <b>hbcw-dept-b</b>.</p>
+<div class="chart"><canvas id="cohortHist"></canvas></div>
+<div class="chart"><canvas id="cohortShare"></canvas></div>
+<div class="chart"><canvas id="res"></canvas></div>
+<div class="chart"><canvas id="cum"></canvas></div>
+<script>
+const DATA = __DATA__;
+const PHASE1 = __PHASE1__;
+const labels = DATA.map(d => d.t.toFixed(0));
+const pt = { pointRadius: 0, borderWidth: 2, tension: 0.2 };
+const phaseLine = {
+  id: 'phaseLine',
+  afterDraw(chart) {
+    const idx = labels.findIndex(l => Number(l) >= PHASE1);
+    if (idx < 0) return;
+    const px = chart.scales.x.getPixelForValue(idx);
+    const c = chart.ctx, a = chart.chartArea;
+    c.save();
+    c.strokeStyle = '#888';
+    c.setLineDash([5, 5]);
+    c.beginPath();
+    c.moveTo(px, a.top);
+    c.lineTo(px, a.bottom);
+    c.stroke();
+    c.restore();
+  }
+};
+function mk(id, title, series) {
+  new Chart(document.getElementById(id), {
+    type: 'line',
+    data: { labels: labels, datasets: series },
+    options: {
+      responsive: true,
+      interaction: { intersect: false, mode: 'index' },
+      plugins: { title: { display: true, text: title } },
+      scales: { x: { title: { display: true, text: 'seconds' } } }
+    },
+    plugins: [phaseLine]
+  });
+}
+mk('cohortHist', 'Cohort-level historical borrowing (decayed EMA, cpu cores)', [
+  { label: 'Cohort hbcw-dept-a (weight=2)', data: DATA.map(d => d.aCohortHist), borderColor: '#1f77b4', ...pt },
+  { label: 'Cohort hbcw-dept-b (weight=1)', data: DATA.map(d => d.bCohortHist), borderColor: '#d62728', ...pt }
+]);
+mk('cohortShare', 'Cohort-level weighted share (divided by Cohort fairSharing.weight)', [
+  { label: 'Cohort hbcw-dept-a (weight=2)', data: DATA.map(d => d.aCohortShare), borderColor: '#1f77b4', ...pt },
+  { label: 'Cohort hbcw-dept-b (weight=1)', data: DATA.map(d => d.bCohortShare), borderColor: '#d62728', ...pt }
+]);
+mk('res', 'Instantaneous reserving workloads per Sub-Cohort', [
+  { label: 'Cohort hbcw-dept-a (weight=2)', data: DATA.map(d => d.aReserving), borderColor: '#1f77b4', ...pt },
+  { label: 'Cohort hbcw-dept-b (weight=1)', data: DATA.map(d => d.bReserving), borderColor: '#d62728', ...pt }
+]);
+mk('cum', 'Cumulative usage per Sub-Cohort (cpu-seconds)', [
+  { label: 'Cohort hbcw-dept-a (weight=2)', data: DATA.map(d => d.aCum), borderColor: '#1f77b4', ...pt },
+  { label: 'Cohort hbcw-dept-b (weight=1)', data: DATA.map(d => d.bCum), borderColor: '#d62728', ...pt }
+]);
+</script>
+</body>
+</html>
+`
+
+const cohortHierarchyTemplate = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Historical Borrowing: Two-level Cohort + ClusterQueue ranking</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 24px; color: #222; }
+  .chart { max-width: 1000px; margin: 0 0 40px; }
+  p { max-width: 1000px; }
+</style>
+</head>
+<body>
+<h1>Two-Level Historical Borrowing: Inter-Cohort &amp; Intra-Cohort Ranking</h1>
+<p>In phase 1 (left of the dashed line), <b>hbch-a1</b> inside <b>hbch-dept-a</b>
+borrows alone. In phase 2, all three queues (<b>hbch-a1</b>, sibling <b>hbch-a2</b>,
+and peer cohort queue <b>hbch-b1</b>) compete simultaneously:
+<b>hbch-b1 &gt; hbch-a2 &gt; hbch-a1</b>.</p>
+<div class="chart"><canvas id="cohortHist"></canvas></div>
+<div class="chart"><canvas id="cqHist"></canvas></div>
+<div class="chart"><canvas id="res"></canvas></div>
+<div class="chart"><canvas id="cum"></canvas></div>
+<script>
+const DATA = __DATA__;
+const PHASE1 = __PHASE1__;
+const labels = DATA.map(d => d.t.toFixed(0));
+const pt = { pointRadius: 0, borderWidth: 2, tension: 0.2 };
+const phaseLine = {
+  id: 'phaseLine',
+  afterDraw(chart) {
+    const idx = labels.findIndex(l => Number(l) >= PHASE1);
+    if (idx < 0) return;
+    const px = chart.scales.x.getPixelForValue(idx);
+    const c = chart.ctx, a = chart.chartArea;
+    c.save();
+    c.strokeStyle = '#888';
+    c.setLineDash([5, 5]);
+    c.beginPath();
+    c.moveTo(px, a.top);
+    c.lineTo(px, a.bottom);
+    c.stroke();
+    c.restore();
+  }
+};
+function mk(id, title, series) {
+  new Chart(document.getElementById(id), {
+    type: 'line',
+    data: { labels: labels, datasets: series },
+    options: {
+      responsive: true,
+      interaction: { intersect: false, mode: 'index' },
+      plugins: { title: { display: true, text: title } },
+      scales: { x: { title: { display: true, text: 'seconds' } } }
+    },
+    plugins: [phaseLine]
+  });
+}
+mk('cohortHist', 'Cohort-level historical borrowing (decayed EMA, cpu cores)', [
+  { label: 'Cohort hbch-dept-a', data: DATA.map(d => d.aCohortHist), borderColor: '#d62728', ...pt },
+  { label: 'Cohort hbch-dept-b', data: DATA.map(d => d.bCohortHist), borderColor: '#1f77b4', ...pt }
+]);
+mk('cqHist', 'ClusterQueue-level historical borrowing (decayed EMA, cpu cores)', [
+  { label: 'CQ hbch-a1 (phase 1+2)', data: DATA.map(d => d.a1Hist), borderColor: '#d62728', ...pt },
+  { label: 'CQ hbch-a2 (phase 2 fresh sibling)', data: DATA.map(d => d.a2Hist), borderColor: '#ff7f0e', ...pt },
+  { label: 'CQ hbch-b1 (phase 2 peer cohort)', data: DATA.map(d => d.b1Hist), borderColor: '#1f77b4', ...pt }
+]);
+mk('res', 'Instantaneous reserving workloads per ClusterQueue', [
+  { label: 'CQ hbch-a1', data: DATA.map(d => d.a1Reserving), borderColor: '#d62728', ...pt },
+  { label: 'CQ hbch-a2', data: DATA.map(d => d.a2Reserving), borderColor: '#ff7f0e', ...pt },
+  { label: 'CQ hbch-b1', data: DATA.map(d => d.b1Reserving), borderColor: '#1f77b4', ...pt }
+]);
+mk('cum', 'Cumulative usage per ClusterQueue (cpu-seconds)', [
+  { label: 'CQ hbch-a1', data: DATA.map(d => d.a1Cum), borderColor: '#d62728', ...pt },
+  { label: 'CQ hbch-a2', data: DATA.map(d => d.a2Cum), borderColor: '#ff7f0e', ...pt },
+  { label: 'CQ hbch-b1', data: DATA.map(d => d.bCum), borderColor: '#1f77b4', ...pt }
+]);
+</script>
+</body>
+</html>
+`
+
+const cohortHandoffTemplate = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Historical Borrowing: Cohort-level sibling handoff</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 24px; color: #222; }
+  .chart { max-width: 1000px; margin: 0 0 40px; }
+  p { max-width: 1000px; }
+</style>
+</head>
+<body>
+<h1>Cohort-level Historical Borrowing: Sibling Queue Handoff</h1>
+<p>In phase 1 (left of the dashed line), <b>hbc-a1</b> inside sub-cohort <b>hbc-dept-a</b>
+borrows alone. In phase 2, <b>hbc-a1</b> stops completely and a brand-new sibling
+queue <b>hbc-a2</b> (with zero queue-level history) competes against <b>hbc-b1</b>
+in peer sub-cohort <b>hbc-dept-b</b>. Because parent Cohort <b>hbc-dept-a</b>
+retains the historical borrowing penalty, <b>hbc-b1</b> is prioritized over <b>hbc-a2</b>.</p>
+<div class="chart"><canvas id="cohortHist"></canvas></div>
+<div class="chart"><canvas id="cqHist"></canvas></div>
+<div class="chart"><canvas id="cohortShare"></canvas></div>
+<div class="chart"><canvas id="res"></canvas></div>
+<div class="chart"><canvas id="cum"></canvas></div>
+<script>
+const DATA = __DATA__;
+const PHASE1 = __PHASE1__;
+const labels = DATA.map(d => d.t.toFixed(0));
+const pt = { pointRadius: 0, borderWidth: 2, tension: 0.2 };
+const phaseLine = {
+  id: 'phaseLine',
+  afterDraw(chart) {
+    const idx = labels.findIndex(l => Number(l) >= PHASE1);
+    if (idx < 0) return;
+    const px = chart.scales.x.getPixelForValue(idx);
+    const c = chart.ctx, a = chart.chartArea;
+    c.save();
+    c.strokeStyle = '#888';
+    c.setLineDash([5, 5]);
+    c.beginPath();
+    c.moveTo(px, a.top);
+    c.lineTo(px, a.bottom);
+    c.stroke();
+    c.restore();
+  }
+};
+function mk(id, title, series) {
+  new Chart(document.getElementById(id), {
+    type: 'line',
+    data: { labels: labels, datasets: series },
+    options: {
+      responsive: true,
+      interaction: { intersect: false, mode: 'index' },
+      plugins: { title: { display: true, text: title } },
+      scales: { x: { title: { display: true, text: 'seconds' } } }
+    },
+    plugins: [phaseLine]
+  });
+}
+mk('cohortHist', 'Cohort-level historical borrowing (decayed EMA, cpu cores)', [
+  { label: 'Cohort hbc-dept-a', data: DATA.map(d => d.aCohortHist), borderColor: '#d62728', ...pt },
+  { label: 'Cohort hbc-dept-b', data: DATA.map(d => d.bCohortHist), borderColor: '#1f77b4', ...pt }
+]);
+mk('cqHist', 'ClusterQueue-level historical borrowing (decayed EMA, cpu cores)', [
+  { label: 'CQ hbc-a1 (phase 1)', data: DATA.map(d => d.a1Hist), borderColor: '#ff7f0e', ...pt },
+  { label: 'CQ hbc-a2 (phase 2)', data: DATA.map(d => d.a2Hist), borderColor: '#d62728', ...pt },
+  { label: 'CQ hbc-b1 (phase 2)', data: DATA.map(d => d.b1Hist), borderColor: '#1f77b4', ...pt }
+]);
+mk('cohortShare', 'Cohort-level weighted share (lower wins admission)', [
+  { label: 'Cohort hbc-dept-a', data: DATA.map(d => d.aCohortShare), borderColor: '#d62728', ...pt },
+  { label: 'Cohort hbc-dept-b', data: DATA.map(d => d.bCohortShare), borderColor: '#1f77b4', ...pt }
+]);
+mk('res', 'Instantaneous reserving workloads per ClusterQueue', [
+  { label: 'CQ hbc-a1', data: DATA.map(d => d.a1Reserving), borderColor: '#ff7f0e', ...pt },
+  { label: 'CQ hbc-a2', data: DATA.map(d => d.a2Reserving), borderColor: '#d62728', ...pt },
+  { label: 'CQ hbc-b1', data: DATA.map(d => d.b1Reserving), borderColor: '#1f77b4', ...pt }
+]);
+mk('cum', 'Cumulative usage (cpu-seconds)', [
+  { label: 'Cohort hbc-dept-a (total)', data: DATA.map(d => d.aCum), borderColor: '#d62728', ...pt },
+  { label: 'CQ hbc-a2 (phase 2 sibling)', data: DATA.map(d => d.a2Cum), borderColor: '#ff7f0e', borderDash: [4, 4], ...pt },
+  { label: 'Cohort hbc-dept-b (hbc-b1)', data: DATA.map(d => d.bCum), borderColor: '#1f77b4', ...pt }
+]);
+</script>
+</body>
+</html>
+`
+
+const cohortRecencyTemplate = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Historical Borrowing: Cohort-level recency weighting</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 24px; color: #222; }
+  .chart { max-width: 1000px; margin: 0 0 40px; }
+  p { max-width: 1000px; }
+</style>
+</head>
+<body>
+<h1>Cohort-level Recency Weighting Across Multi-Queue Sub-Cohorts</h1>
+<p>Sub-cohort <b>hbcr-dept-a</b> (queues a1 + a2) borrows alone in phase 1, then
+stops. Sub-cohort <b>hbcr-dept-b</b> (queues b1 + b2) borrows alone in phase 2,
+then stops. In phase 3 all four queues compete; <b>hbcr-dept-b</b> carries the
+fresher cohort-level history, so <b>hbcr-dept-a</b> is prioritized first.</p>
+<div class="chart"><canvas id="cohortHist"></canvas></div>
+<div class="chart"><canvas id="cohortShare"></canvas></div>
+<div class="chart"><canvas id="res"></canvas></div>
+<div class="chart"><canvas id="cum"></canvas></div>
+<script>
+const DATA = __DATA__;
+const PHASES = __PHASES__;
+const labels = DATA.map(d => d.t.toFixed(0));
+const pt = { pointRadius: 0, borderWidth: 2, tension: 0.2 };
+const phaseLines = {
+  id: 'phaseLines',
+  afterDraw(chart) {
+    const c = chart.ctx, a = chart.chartArea;
+    PHASES.forEach(p => {
+      const idx = labels.findIndex(l => Number(l) >= p);
+      if (idx < 0) return;
+      const px = chart.scales.x.getPixelForValue(idx);
+      c.save();
+      c.strokeStyle = '#888';
+      c.setLineDash([5, 5]);
+      c.beginPath();
+      c.moveTo(px, a.top);
+      c.lineTo(px, a.bottom);
+      c.stroke();
+      c.restore();
+    });
+  }
+};
+function mk(id, title, series) {
+  new Chart(document.getElementById(id), {
+    type: 'line',
+    data: { labels: labels, datasets: series },
+    options: {
+      responsive: true,
+      interaction: { intersect: false, mode: 'index' },
+      plugins: { title: { display: true, text: title } },
+      scales: { x: { title: { display: true, text: 'seconds' } } }
+    },
+    plugins: [phaseLines]
+  });
+}
+mk('cohortHist', 'Cohort-level historical borrowing (decayed EMA, cpu cores)', [
+  { label: 'Cohort hbcr-dept-a', data: DATA.map(d => d.aCohortHist), borderColor: '#d62728', ...pt },
+  { label: 'Cohort hbcr-dept-b', data: DATA.map(d => d.bCohortHist), borderColor: '#1f77b4', ...pt }
+]);
+mk('cohortShare', 'Cohort-level weighted share (lower wins admission)', [
+  { label: 'Cohort hbcr-dept-a', data: DATA.map(d => d.aCohortShare), borderColor: '#d62728', ...pt },
+  { label: 'Cohort hbcr-dept-b', data: DATA.map(d => d.bCohortShare), borderColor: '#1f77b4', ...pt }
+]);
+mk('res', 'Total reserving workloads per sub-cohort (a1+a2 vs b1+b2)', [
+  { label: 'Cohort hbcr-dept-a (a1+a2)', data: DATA.map(d => d.aReserving), borderColor: '#d62728', ...pt },
+  { label: 'Cohort hbcr-dept-b (b1+b2)', data: DATA.map(d => d.bReserving), borderColor: '#1f77b4', ...pt }
+]);
+mk('cum', 'Cumulative usage per sub-cohort (cpu-seconds)', [
+  { label: 'Cohort hbcr-dept-a', data: DATA.map(d => d.aCum), borderColor: '#d62728', ...pt },
+  { label: 'Cohort hbcr-dept-b', data: DATA.map(d => d.bCum), borderColor: '#1f77b4', ...pt }
+]);
+</script>
+</body>
+</html>
+`
 
 func envDuration(name string, def time.Duration) time.Duration {
 	if v := os.Getenv(name); v != "" {
@@ -786,12 +2029,10 @@ mk('hist', 'Historical borrowing (decayed EMA, cpu cores)', [
   { label: 'hb-a', data: DATA.map(d => d.aHist), borderColor: '#d62728', ...pt },
   { label: 'hb-b', data: DATA.map(d => d.bHist), borderColor: '#1f77b4', ...pt }
 ]);
-// Borrowing that actually feeds the DRS score, reconstructed from the weighted
-// share (share = borrowing/lendable*1000). It equals max(instantaneous, EMA):
-// it tracks live borrowing while a queue is active and falls back to the EMA
-// once the queue stops borrowing, which is what keeps a recent borrower's share
-// elevated. Dashed overlay is the EMA from the first chart for comparison.
-mk('eff', 'Borrowing feeding DRS = max(instantaneous, EMA) (cpu cores)', [
+// Effective borrowing feeding the DRS score, reconstructed from the weighted
+// share (share = effectiveBorrowing/lendable*1000, where effectiveBorrowing =
+// currentBorrowing + k * EMA). Dashed overlay is the raw EMA for comparison.
+mk('eff', 'Effective borrowing feeding DRS = current + k * EMA (cpu cores)', [
   { label: 'hb-a (DRS)', data: DATA.map(d => d.aShare / 1000 * LENDABLE), borderColor: '#d62728', ...pt },
   { label: 'hb-b (DRS)', data: DATA.map(d => d.bShare / 1000 * LENDABLE), borderColor: '#1f77b4', ...pt },
   { label: 'hb-a (EMA)', data: DATA.map(d => d.aHist), borderColor: '#d62728', borderDash: [4, 4], ...pt },
