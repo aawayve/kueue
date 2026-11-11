@@ -153,12 +153,12 @@ var _ = ginkgo.Describe("Historical Borrowing visualization", ginkgo.Label("feat
 	})
 
 	// This case probes long-term (cumulative) fairness. hb-a runs ALONE for many
-	// half-lives, building a large head start, then both queues saturate. Because
-	// max(instantaneous, EMA) only remembers ~one half-life of borrowing, the
-	// make-up hb-b receives in phase 2 is bounded and cannot recover hb-a's
-	// multi-half-life lead: hb-a keeps a permanent cumulative advantage. The
+	// half-lives, building a large head start, then both queues saturate. The
+	// score uses current + k * EMA, and the EMA forgets borrowing after a few
+	// half-lives, so the make-up hb-b receives in phase 2 is bounded and does
+	// not repay hb-a's lead: history is recency-weighted, not a debt ledger. The
 	// chart and the final assertion make that gap explicit.
-	ginkgo.It("shows max(instantaneous, EMA) is not long-term fair: hb-a keeps a permanent cumulative lead", func() {
+	ginkgo.It("is recency-weighted, not a debt ledger: hb-a keeps a cumulative lead after an early solo burst", func() {
 		// Half-life is 10s (see the e2e config), comparable to the phases, so the
 		// EMA penalty persists into phase 2 and hb-b gets a catch-up window.
 		phase1 := envDuration("HBFAIR_PHASE1_SECONDS", 20*time.Second)
@@ -242,7 +242,7 @@ var _ = ginkgo.Describe("Historical Borrowing visualization", ginkgo.Label("feat
 		// exceeds hb-b's. A bounded-memory EMA gives no credit for the long time
 		// hb-b was starved, so the head start is never repaid.
 		gomega.Expect(last.ACumCPU).To(gomega.BeNumerically(">", last.BCumCPU),
-			"expected hb-a to retain a cumulative lead: max(instantaneous, EMA) is not long-term fair")
+			"expected hb-a to retain a cumulative lead: decayed history does not repay past borrowing")
 	})
 
 	// This case shows that historical borrowing is recency-weighted. team-a
@@ -1751,7 +1751,7 @@ func writeHTML(samples []sample, warmupSeconds float64) (string, error) {
 	// lendable is the cohort's total lendable cpu (cohort nominal + both CQs'
 	// nominal). The weighted share is borrowing/lendable*1000, so dividing the
 	// share back by 1000 and multiplying by lendable reconstructs the exact
-	// borrowing (max of instantaneous and EMA) that fed the DRS score.
+	// effective borrowing (current + k * EMA) that fed the DRS score.
 	lendable := cpuCores(cohortCPU) + 2*cpuCores(cqCPU)
 
 	html := strings.NewReplacer(
@@ -1901,11 +1901,11 @@ const fairnessTemplate = `<!DOCTYPE html>
 </style>
 </head>
 <body>
-<h1>Is max(instantaneous, EMA) long-term fair?</h1>
+<h1>Does current + k * EMA repay a cumulative head start?</h1>
 <p><b>hb-a</b> borrows alone for the whole first phase (left of the dashed line),
 many half-lives long, building a large cumulative head start. In the second phase
-<b>hb-b</b> also demands continuously. Because the EMA only remembers ~one
-half-life of borrowing, hb-b gets a bounded make-up burst and then the two queues
+<b>hb-b</b> also demands continuously. Because the EMA forgets borrowing after a
+few half-lives, hb-b gets a bounded make-up burst and then the two queues
 split capacity evenly &mdash; so hb-a's head start is <b>never repaid</b>. The
 cumulative-usage gap opens during phase 1 and then plateaus instead of closing.</p>
 <div class="chart"><canvas id="cum"></canvas></div>

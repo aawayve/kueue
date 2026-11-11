@@ -80,7 +80,7 @@ for hl in "${HALFLIVES[@]}"; do
   run_dir="$PWD/$SWEEP_DIR/hl${hl}"
   mkdir -p "$run_dir"
   ARTIFACTS="$run_dir" bin/ginkgo run \
-    --focus="is not long-term fair" \
+    --focus="not a debt ledger" \
     --timeout=15m -v \
     ./test/e2e/singlecluster/historicalborrowing/... 2>&1 | tee "$SWEEP_DIR/hl${hl}.log"
 
