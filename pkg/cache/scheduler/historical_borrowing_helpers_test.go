@@ -24,6 +24,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	testingclock "k8s.io/utils/clock/testing"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -33,46 +34,57 @@ import (
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 )
 
-// Shared fixtures for the historical-borrowing unit tests. Keeping the cache
-// builders, seed helpers, and assertions here gives every test file one source
-// of truth and avoids the near-identical per-file copies.
-
 const halfLife = time.Hour
 
-// cpuFR is declared in oversized_limits_test.go within this package.
+var hbBaseTime = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 
-// cpuHistory returns the node's remembered cpu borrowing, in milliCPU.
 func cpuHistory(rn resourceNode) float64 {
 	return rn.HistoricalBorrowing[corev1.ResourceCPU]
 }
 
-// sampleCQAfter samples the CQ as if elapsed had passed since its previous
-// sample, by backdating the in-memory sampling clock.
+func hbNow(c *Cache) time.Time {
+	if c.hb.clock != nil {
+		return c.hb.clock.Now()
+	}
+	return hbBaseTime
+}
+
 func sampleCQAfter(c *Cache, name kueue.ClusterQueueReference, elapsed time.Duration) (*kueue.HistoricalBorrowingStatus, bool) {
-	now := time.Now()
 	c.initHistoricalBorrowingLastSampleLocked()
-	c.hb.lastSample[historicalSeededKey("cq", string(name))] = now.Add(-elapsed)
-	status, _, sampled := c.SyncCQHistoricalBorrowing(name, nil, now, true)
+	key := historicalSeededKey("cq", string(name))
+	base, ok := c.hb.lastSample[key]
+	if !ok {
+		base = hbNow(c)
+	}
+	at := base.Add(elapsed)
+	if clk, ok := c.hb.clock.(*testingclock.FakeClock); ok && at.After(clk.Now()) {
+		clk.SetTime(at)
+	}
+	status, _, sampled := c.SyncCQHistoricalBorrowing(name, nil, at, true)
 	return status, sampled
 }
 
-// sampleCohortAfter is sampleCQAfter for a Cohort.
 func sampleCohortAfter(c *Cache, name kueue.CohortReference, elapsed time.Duration) (*kueue.HistoricalBorrowingStatus, bool) {
-	now := time.Now()
 	c.initHistoricalBorrowingLastSampleLocked()
-	c.hb.lastSample[historicalSeededKey("cohort", string(name))] = now.Add(-elapsed)
-	status, _, sampled := c.SyncCohortHistoricalBorrowing(name, nil, now, true)
+	key := historicalSeededKey("cohort", string(name))
+	base, ok := c.hb.lastSample[key]
+	if !ok {
+		base = hbNow(c)
+	}
+	at := base.Add(elapsed)
+	if clk, ok := c.hb.clock.(*testingclock.FakeClock); ok && at.After(clk.Now()) {
+		clk.SetTime(at)
+	}
+	status, _, sampled := c.SyncCohortHistoricalBorrowing(name, nil, at, true)
 	return status, sampled
 }
 
-// loadCQ loads a persisted status into the CQ as a non-leader replica does.
 func loadCQ(c *Cache, name kueue.ClusterQueueReference, status *kueue.HistoricalBorrowingStatus) {
-	c.SyncCQHistoricalBorrowing(name, status, time.Now(), false)
+	c.SyncCQHistoricalBorrowing(name, status, hbNow(c), false)
 }
 
-// loadCohort is loadCQ for a Cohort.
 func loadCohort(c *Cache, name kueue.CohortReference, status *kueue.HistoricalBorrowingStatus) {
-	c.SyncCohortHistoricalBorrowing(name, status, time.Now(), false)
+	c.SyncCohortHistoricalBorrowing(name, status, hbNow(c), false)
 }
 
 func historicalBorrowingCfg() *configapi.HistoricalBorrowingConfig {
@@ -82,34 +94,31 @@ func historicalBorrowingCfg() *configapi.HistoricalBorrowingConfig {
 	}
 }
 
-// historicalBorrowingCfgK returns the default config with an explicit weight k
-// (BorrowingHistoryWeight).
 func historicalBorrowingCfgK(k float64) *configapi.HistoricalBorrowingConfig {
 	cfg := historicalBorrowingCfg()
 	cfg.BorrowingHistoryWeight = new(resource.MustParse(strconv.FormatFloat(k, 'f', -1, 64)))
 	return cfg
 }
 
-// cpuCores returns the internal Amount for n CPU cores (stored as milli).
 func cpuCores(n int64) resources.Amount {
 	return resources.NewAmount(n * 1000)
 }
 
-// cpuHistoryStatus builds a persisted status carrying milli cpu of remembered
-// borrowing, used to drive the load/restore paths. Its LastUpdate is a second
-// ahead so it is newer than the load the cache does when adding the node.
 func cpuHistoryStatus(milli int64) *kueue.HistoricalBorrowingStatus {
 	return &kueue.HistoricalBorrowingStatus{
 		BorrowedResources: corev1.ResourceList{
 			corev1.ResourceCPU: resources.NewResourceFormatter().ResourceQuantity(corev1.ResourceCPU, milli),
 		},
-		LastUpdate: metav1.NewTime(time.Now().Add(time.Second)),
+		LastUpdate: metav1.NewTime(hbBaseTime.Add(time.Second)),
 	}
 }
 
-// singleFlavorCQ builds the CQ ("cq", nominal cpu 10, flavor "default") used by
-// the single-flavor tests. It is a function (not a value) so callers that
-// delete and recreate the CQ get a fresh object each time.
+func withHBStatus(fs **kueue.FairSharingStatus, milli int64, lastUpdate time.Time) {
+	s := cpuHistoryStatus(milli)
+	s.LastUpdate = metav1.NewTime(lastUpdate)
+	*fs = &kueue.FairSharingStatus{HistoricalBorrowingStatus: s}
+}
+
 func singleFlavorCQ() *kueue.ClusterQueue {
 	return utiltestingapi.MakeClusterQueue("cq").
 		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj()).
@@ -117,25 +126,18 @@ func singleFlavorCQ() *kueue.ClusterQueue {
 		Obj()
 }
 
-// singleFlavorCohort builds the Cohort ("cohort", nominal cpu 20) parent.
 func singleFlavorCohort() *kueue.Cohort {
 	return utiltestingapi.MakeCohort("cohort").
 		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "20").Obj()).
 		Obj()
 }
 
-// cqSpec describes a ClusterQueue for newSingleFlavorCache: its name, nominal
-// cpu quota, and (optional) fair weight. A zero weight leaves the default.
 type cqSpec struct {
 	name    string
 	nominal string
 	weight  float64
 }
 
-// newSingleFlavorCache builds an active historical-borrowing cache with one
-// cohort ("cohort") providing cohortNominal cpu on the "default" flavor and the
-// given sibling ClusterQueues under it. It backs every single-flavor fixture so
-// the builders below differ only in their cohort/CQ parameters.
 func newSingleFlavorCache(t *testing.T, cfg *configapi.HistoricalBorrowingConfig, cohortNominal string, cqs ...cqSpec) *Cache {
 	t.Helper()
 	features.SetFeatureGateDuringTest(t, features.HistoricalBorrowingFairSharing, true)
@@ -144,42 +146,35 @@ func newSingleFlavorCache(t *testing.T, cfg *configapi.HistoricalBorrowingConfig
 	cohort := utiltestingapi.MakeCohort("cohort").
 		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, cohortNominal).Obj()).
 		Obj()
-	cache := New(utiltesting.NewFakeClient(), WithFairSharing(true), WithHistoricalBorrowing(cfg))
+	cache := New(utiltesting.NewFakeClient(), WithFairSharing(true), withHistoricalBorrowing(cfg))
+	cache.hb.clock = testingclock.NewFakeClock(hbBaseTime)
 	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("default").Obj())
 	if err := cache.AddOrUpdateCohort(cohort); err != nil {
 		t.Fatalf("AddOrUpdateCohort: %v", err)
 	}
 	for _, spec := range cqs {
-		cq := utiltestingapi.MakeClusterQueue(spec.name).
+		cqW := utiltestingapi.MakeClusterQueue(spec.name).
 			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, spec.nominal).Obj()).
-			Cohort("cohort").
-			Obj()
-		if err := cache.AddClusterQueue(ctx, cq); err != nil {
-			t.Fatalf("AddClusterQueue %s: %v", spec.name, err)
-		}
+			Cohort("cohort")
 		if spec.weight != 0 {
-			cache.hm.ClusterQueue(kueue.ClusterQueueReference(spec.name)).FairWeight = spec.weight
+			cqW = cqW.FairWeight(resource.MustParse(strconv.FormatFloat(spec.weight, 'f', -1, 64)))
+		}
+		if err := cache.AddClusterQueue(ctx, cqW.Obj()); err != nil {
+			t.Fatalf("AddClusterQueue %s: %v", spec.name, err)
 		}
 	}
 	return cache
 }
 
-// newHistoricalBorrowingCache returns a cache with one CQ ("cq", nominal cpu 10)
-// nested in one Cohort ("cohort", nominal cpu 20).
 func newHistoricalBorrowingCache(t *testing.T) *Cache {
 	return newSingleFlavorCache(t, historicalBorrowingCfg(), "20", cqSpec{name: "cq", nominal: "10"})
 }
 
-// newTwoCQCohortCache returns a cache with two sibling CQs ("cqA", "cqB"), each
-// with cpu nominal 5, under one cohort ("cohort", cpu nominal 20).
 func newTwoCQCohortCache(t *testing.T) *Cache {
 	return newSingleFlavorCache(t, historicalBorrowingCfg(), "20",
 		cqSpec{name: "cqA", nominal: "5"}, cqSpec{name: "cqB", nominal: "5"})
 }
 
-// newCatchupCache builds a cache with two sibling CQs ("cqA", "cqB") of zero
-// nominal cpu quota under a cohort that owns the whole cpu pool, with the given
-// fair weights and historical borrowing config.
 func newCatchupCache(t *testing.T, cfg *configapi.HistoricalBorrowingConfig, wA, wB float64) *Cache {
 	return newSingleFlavorCache(t, cfg, "100",
 		cqSpec{name: "cqA", nominal: "0", weight: wA}, cqSpec{name: "cqB", nominal: "0", weight: wB})
@@ -189,9 +184,6 @@ const hbGPU = corev1.ResourceName("example.com/gpu")
 
 var hbGPUFR = resources.FlavorResource{Flavor: "default", Resource: hbGPU}
 
-// newGPUCache returns a cache with one CQ ("cq", nominal 0 GPUs, so all its
-// usage is borrowed) in one Cohort ("cohort", nominal 8 GPUs). GPUs are
-// accounted in whole units, unlike milliCPU.
 func newGPUCache(t *testing.T, cfg *configapi.HistoricalBorrowingConfig) *Cache {
 	t.Helper()
 	features.SetFeatureGateDuringTest(t, features.HistoricalBorrowingFairSharing, true)
@@ -200,7 +192,8 @@ func newGPUCache(t *testing.T, cfg *configapi.HistoricalBorrowingConfig) *Cache 
 	gpuQuotas := func(nominal string) kueue.FlavorQuotas {
 		return *utiltestingapi.MakeFlavorQuotas("default").Resource(hbGPU, nominal).Obj()
 	}
-	cache := New(utiltesting.NewFakeClient(), WithFairSharing(true), WithHistoricalBorrowing(cfg))
+	cache := New(utiltesting.NewFakeClient(), WithFairSharing(true), withHistoricalBorrowing(cfg))
+	cache.hb.clock = testingclock.NewFakeClock(hbBaseTime)
 	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("default").Obj())
 	if err := cache.AddOrUpdateCohort(utiltestingapi.MakeCohort("cohort").ResourceGroup(gpuQuotas("8")).Obj()); err != nil {
 		t.Fatalf("AddOrUpdateCohort: %v", err)
@@ -212,8 +205,6 @@ func newGPUCache(t *testing.T, cfg *configapi.HistoricalBorrowingConfig) *Cache 
 	return cache
 }
 
-// newTwoFlavorCache returns a cache with a single CQ providing cpu on two
-// flavors (f1, f2), used to exercise per-resource aggregation.
 func newTwoFlavorCache(t *testing.T) *Cache {
 	t.Helper()
 	features.SetFeatureGateDuringTest(t, features.HistoricalBorrowingFairSharing, true)
@@ -233,7 +224,8 @@ func newTwoFlavorCache(t *testing.T) *Cache {
 		).
 		Obj()
 
-	cache := New(utiltesting.NewFakeClient(), WithFairSharing(true), WithHistoricalBorrowing(historicalBorrowingCfg()))
+	cache := New(utiltesting.NewFakeClient(), WithFairSharing(true), withHistoricalBorrowing(historicalBorrowingCfg()))
+	cache.hb.clock = testingclock.NewFakeClock(hbBaseTime)
 	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("f1").Obj())
 	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("f2").Obj())
 	if err := cache.AddOrUpdateCohort(cohort); err != nil {
@@ -245,24 +237,16 @@ func newTwoFlavorCache(t *testing.T) *Cache {
 	return cache
 }
 
-// seedCPUHistoryK directly sets a node's remembered cpu borrowing and weight k,
-// bypassing the sampling path, so a single contended allocation can be measured
-// for a known history at a chosen k.
 func seedCPUHistoryK(rn *resourceNode, amount resources.Amount, k float64) {
 	ensureHistoricalBorrowingMap(rn)
 	rn.HistoricalBorrowing[corev1.ResourceCPU] = amountFloat64(amount)
 	rn.BorrowingHistoryWeight = k
 }
 
-// seedCPUHistory directly sets a node's remembered cpu borrowing at the default
-// weight k=1, mirroring the cache funnel so DRS computed directly on the live
-// node folds in history.
 func seedCPUHistory(rn *resourceNode, amount resources.Amount) {
 	seedCPUHistoryK(rn, amount, defaultBorrowingHistoryWeight)
 }
 
-// rememberCPUBorrowing makes the named CQ borrow 5 cpu cores, folds it into the
-// historical EMA, then drops the usage so only remembered borrowing remains.
 func rememberCPUBorrowing(cache *Cache, name kueue.ClusterQueueReference) *clusterQueue {
 	cq := cache.hm.ClusterQueue(name)
 	addUsage(cq, cpuFR, cpuCores(10))
@@ -271,9 +255,6 @@ func rememberCPUBorrowing(cache *Cache, name kueue.ClusterQueueReference) *clust
 	return cq
 }
 
-// assertRanksWorse asserts that worse is ranked behind better: a higher
-// dominant resource share (preempted first) and a larger weighted share
-// (admitted last).
 func assertRanksWorse(t *testing.T, worse, better DRS) {
 	t.Helper()
 	if CompareDRS(worse, better) <= 0 {

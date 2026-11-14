@@ -152,7 +152,7 @@ const (
 	// Enable admission fair sharing
 	AdmissionFairSharing featuregate.Feature = "AdmissionFairSharing"
 
-	// owner: @mukund
+	// owner: @mukund-wayve
 	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/9734-historical-usage-fair-sharing
 	//
 	// Enable historical borrowing for cohort-level fair sharing DRS.

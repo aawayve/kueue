@@ -418,7 +418,7 @@ func (r *ClusterQueueReconciler) Update(e event.TypedUpdateEvent[*kueue.ClusterQ
 	}
 	// A new historical borrowing sample changes fair-sharing shares, which can
 	// make a preemption possible for a workload parked as inadmissible.
-	historyUpdated := !equality.Semantic.DeepEqual(historicalBorrowingStatus(e.ObjectOld.Status.FairSharing), historicalBorrowingStatus(e.ObjectNew.Status.FairSharing))
+	historyUpdated := historicalBorrowingStatusUpdated(r.cache, e.ObjectOld.Status.FairSharing, e.ObjectNew.Status.FairSharing)
 	if err := r.qManager.UpdateClusterQueue(e.ObjectNew, specOrQuotaUpdated || historyUpdated); err != nil {
 		log.Error(err, "Failed to update clusterQueue in queue manager")
 	}

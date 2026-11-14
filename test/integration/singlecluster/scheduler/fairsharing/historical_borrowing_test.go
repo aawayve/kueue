@@ -22,7 +22,6 @@ import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
-	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -30,6 +29,9 @@ import (
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/metrics"
+	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
+	testingmetrics "sigs.k8s.io/kueue/pkg/util/testing/metrics"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 	"sigs.k8s.io/kueue/test/util/behavioral/integration"
@@ -229,13 +231,13 @@ var _ = ginkgo.Describe("Scheduler Historical Borrowing Fair Sharing", ginkgo.La
 	}
 
 	// seedAndRestart pins a known remembered-borrowing value on a ClusterQueue
-	// or Cohort (with a lastUpdate one interval in the past) and restarts the
-	// manager with a fresh cache, so the reconciler restores it via the
-	// seed-from-status path.
+	// or Cohort (backdated by two sampling intervals so whole-second LastUpdate
+	// truncation still leaves at least one full interval elapsed) and restarts
+	// the manager with a fresh cache, exercising the seed-from-status path.
 	seedAndRestart := func(obj client.Object, cpu string, fs *config.FairSharing) {
 		ginkgo.GinkgoHelper()
 		fwk.StopManager(ctx)
-		seedBorrowedCPU(obj, cpu, time.Now().Add(-2*time.Second))
+		seedBorrowedCPU(obj, cpu, time.Now().Add(-2*fs.HistoricalBorrowing.BorrowingSamplingInterval.Duration))
 		startHB(fs)
 		eventuallyBorrowedCPU(obj, func(g gomega.Gomega, borrowed resource.Quantity) {
 			g.Expect(borrowed.Cmp(resource.MustParse("1"))).To(gomega.Equal(1))
@@ -269,6 +271,13 @@ var _ = ginkgo.Describe("Scheduler Historical Borrowing Fair Sharing", ginkgo.La
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, defaultFlavor, true)
 		}
 		fwk.StopManager(ctx)
+		for _, cq := range cqs {
+			metrics.ClearClusterQueueMetrics(kueue.ClusterQueueReference(cq.Name))
+			metrics.ClearClusterQueueResourceMetrics(cq.Name)
+		}
+		for _, cohort := range cohorts {
+			metrics.ClearCohortMetrics(kueue.CohortReference(cohort.Name))
+		}
 	})
 
 	ginkgo.It("records historical borrowing on the ClusterQueue and Cohort status", func() {
@@ -289,7 +298,7 @@ var _ = ginkgo.Describe("Scheduler Historical Borrowing Fair Sharing", ginkgo.La
 		createWorkloads("a", 6, "1")
 		expectReserving("a", 6)
 
-		ginkgo.By("Expecting the ClusterQueue history to be sampled and persisted")
+		ginkgo.By("Expecting the ClusterQueue history to be sampled, persisted, and reported as a metric")
 		gomega.Eventually(func(g gomega.Gomega) {
 			cq := &kueue.ClusterQueue{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "a"}, cq)).To(gomega.Succeed())
@@ -297,15 +306,27 @@ var _ = ginkgo.Describe("Scheduler Historical Borrowing Fair Sharing", ginkgo.La
 			g.Expect(cq.Status.FairSharing.HistoricalBorrowingStatus).ToNot(gomega.BeNil())
 			g.Expect(cq.Status.FairSharing.HistoricalBorrowingStatus.BorrowedResources).To(gomega.HaveKey(corev1.ResourceCPU))
 			g.Expect(cq.Status.FairSharing.HistoricalBorrowingStatus.LastUpdate.IsZero()).To(gomega.BeFalse())
+			dps := testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueHistoricalBorrowing, map[string]string{
+				"cluster_queue": "a",
+				"resource":      string(corev1.ResourceCPU),
+			})
+			g.Expect(dps).To(gomega.HaveLen(1))
+			g.Expect(dps[0].Value).To(gomega.BeNumerically(">", 0))
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
-		ginkgo.By("Expecting the Cohort history to be sampled and persisted")
+		ginkgo.By("Expecting the Cohort history to be sampled, persisted, and reported as a metric")
 		gomega.Eventually(func(g gomega.Gomega) {
 			cohort := &kueue.Cohort{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "ch1"}, cohort)).To(gomega.Succeed())
 			g.Expect(cohort.Status.FairSharing).ToNot(gomega.BeNil())
 			g.Expect(cohort.Status.FairSharing.HistoricalBorrowingStatus).ToNot(gomega.BeNil())
 			g.Expect(cohort.Status.FairSharing.HistoricalBorrowingStatus.BorrowedResources).To(gomega.HaveKey(corev1.ResourceCPU))
+			dps := testingmetrics.CollectFilteredGaugeVec(metrics.CohortHistoricalBorrowing, map[string]string{
+				"cohort":   "ch1",
+				"resource": string(corev1.ResourceCPU),
+			})
+			g.Expect(dps).To(gomega.HaveLen(1))
+			g.Expect(dps[0].Value).To(gomega.BeNumerically(">", 0))
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 	})
 
@@ -369,6 +390,14 @@ var _ = ginkgo.Describe("Scheduler Historical Borrowing Fair Sharing", ginkgo.La
 
 		ginkgo.By("Seeding a with remembered borrowing and restarting the manager")
 		seedAndRestart(cqA, "5", hbFairSharing(time.Second, time.Hour, "0"))
+		gomega.Eventually(func(g gomega.Gomega) {
+			dps := testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueHistoricalBorrowing, map[string]string{
+				"cluster_queue": "a",
+				"resource":      string(corev1.ResourceCPU),
+			})
+			g.Expect(dps).To(gomega.HaveLen(1))
+			g.Expect(dps[0].Value).To(gomega.BeNumerically(">", 1))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 		ginkgo.By("Queueing equal demand on a and b while lender holds all capacity")
 		queueBehindLender(lender, "b", "a")
@@ -413,25 +442,41 @@ var _ = ginkgo.Describe("Scheduler Historical Borrowing Fair Sharing", ginkgo.La
 		})
 	})
 
-	ginkgo.It("does not record history when the strategy is Borrowing", func() {
+	ginkgo.It("does not record or apply history when the strategy is Borrowing", func() {
 		// Default FairSharing (Borrowing strategy) and feature gate left off: the
-		// sampling controllers must not run and no history must be written.
+		// sampling controllers must not run, no history must be written, and any
+		// pre-existing saved history must be ignored in admission ordering.
 		fwk.StartManager(ctx, cfg, managerAndSchedulerSetup(nil))
 		createFlavor()
 
-		createQueue(cpuQueue("a", "all", "1").Obj())
-		createQueue(cpuQueue("lender", "all", "5").Obj())
+		cqA := createQueue(cpuQueue("a", "all", "1").Obj())
+		createQueue(cpuQueue("b", "all", "1").Obj())
+		lender := createQueue(cpuQueue("lender", "all", "4").Obj())
 
-		ginkgo.By("a borrows, but no historical borrowing status is written")
-		createWorkloads("a", 6, "1")
-		expectReserving("a", 6)
+		ginkgo.By("a borrows, but no historical borrowing status or metric is written")
+		createWorkloads("a", 5, "1")
+		expectReserving("a", 5)
 		gomega.Consistently(func(g gomega.Gomega) {
 			cq := &kueue.ClusterQueue{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "a"}, cq)).To(gomega.Succeed())
 			if cq.Status.FairSharing != nil {
 				g.Expect(cq.Status.FairSharing.HistoricalBorrowingStatus).To(gomega.BeNil())
 			}
+			g.Expect(testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueHistoricalBorrowing, map[string]string{"cluster_queue": "a"})).To(gomega.BeEmpty())
 		}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
+		integration.FinishRunningWorkloadsInCQ(ctx, k8sClient, cqA, 5)
+		expectReserving("a", 0)
+
+		ginkgo.By("Seeding stale HistoricalBorrowingStatus on a and restarting under Borrowing strategy")
+		fwk.StopManager(ctx)
+		seedBorrowedCPU(cqA, "5", time.Now().Add(-2*time.Second))
+		fwk.StartManager(ctx, cfg, managerAndSchedulerSetup(nil))
+
+		ginkgo.By("Queueing equal demand on a and b; stale history is ignored so they split 2 cpu equally")
+		queueBehindLender(lender, "b", "a")
+		integration.FinishRunningWorkloadsInCQ(ctx, k8sClient, lender, 2)
+		expectReserving("a", 1)
+		expectReserving("b", 1)
 	})
 
 	ginkgo.It("decays remembered borrowing to zero and clears the status once borrowing stops", func() {
@@ -460,12 +505,13 @@ var _ = ginkgo.Describe("Scheduler Historical Borrowing Fair Sharing", ginkgo.La
 		// Once the EMA fully decays below the epsilon, the controller writes a nil
 		// status to clear it, so a stale value is not resurrected by seeding on a
 		// later restart. MediumTimeout because reaching zero takes many half-lives.
-		ginkgo.By("Expecting the fully decayed history to clear the persisted status")
+		ginkgo.By("Expecting the fully decayed history to clear the persisted status and metric")
 		gomega.Eventually(func(g gomega.Gomega) {
 			cq := &kueue.ClusterQueue{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "a"}, cq)).To(gomega.Succeed())
 			g.Expect(cq.Status.FairSharing).ToNot(gomega.BeNil())
 			g.Expect(cq.Status.FairSharing.HistoricalBorrowingStatus).To(gomega.BeNil())
+			g.Expect(testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueHistoricalBorrowing, map[string]string{"cluster_queue": "a"})).To(gomega.BeEmpty())
 		}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
 	})
 
@@ -523,9 +569,8 @@ var _ = ginkgo.Describe("Scheduler Historical Borrowing Fair Sharing", ginkgo.La
 		startHB(hbFairSharing(time.Second, 30*time.Second))
 		createFlavor()
 
-		// A member CQ (with no workloads) is required for ch1 to be realized in
-		// the scheduler cache; its zero current borrowing lets the seeded value
-		// decay cleanly without being blended toward live borrowing.
+		// Keep an idle member CQ under ch1 so current borrowing stays zero and
+		// the seeded value decays cleanly without blending live borrowing.
 		createCohort(utiltestingapi.MakeCohort("root").
 			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "8").Obj()).
 			Obj())
@@ -665,7 +710,7 @@ var _ = ginkgo.Describe("Scheduler Historical Borrowing Fair Sharing", ginkgo.La
 		gomega.Consistently(func(g gomega.Gomega) {
 			wl := &kueue.Workload{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wlA), wl)).To(gomega.Succeed())
-			g.Expect(apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeFalse())
+			g.Expect(wl.Status.Conditions).ToNot(utiltesting.HaveConditionStatusTrue(kueue.WorkloadEvicted))
 		}, behavioral.LongConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
 		expectPending("b", 1)
 	})
@@ -696,5 +741,36 @@ var _ = ginkgo.Describe("Scheduler Historical Borrowing Fair Sharing", ginkgo.La
 		behavioral.ExpectPreemptedWorkloadsTotalMetric("b", "InCohortFairSharing", 1)
 		integration.FinishEvictionOfWorkloadsInCQ(ctx, k8sClient, cqA, 1)
 		expectReserving("b", 1)
+	})
+
+	ginkgo.It("retries a pending cohort preemptor once cohort history allows preemption", func() {
+		// Cohort analogue of the pending-preemptor retry spec: cq-a and cq-b sit
+		// in sibling child cohorts ch-a and ch-b, so AlmostLCAs compares ch-a vs
+		// ch-b and preemption becomes valid only once ch-a's sampled history
+		// crosses 0.5 cpu at k=2.
+		startHB(hbFairSharing(time.Second, 4*time.Second, "2"))
+		createFlavor()
+
+		preemption := kueue.ClusterQueuePreemption{
+			ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+			WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+		}
+		createCohort(utiltestingapi.MakeCohort("root").Obj())
+		createCohort(utiltestingapi.MakeCohort("ch-a").Parent("root").Obj())
+		createCohort(utiltestingapi.MakeCohort("ch-b").Parent("root").Obj())
+		cqA := createQueue(cpuQueue("cq-a", "ch-a", "0").Preemption(preemption).Obj())
+		createQueue(cpuQueue("cq-b", "ch-b", "0").Preemption(preemption).Obj())
+		createQueue(cpuQueue("lender", "root", "1").Obj())
+
+		ginkgo.By("cq-a borrows the lendable cpu via ch-a, then cq-b asks for the same amount")
+		createWorkloads("cq-a", 1, "1")
+		expectReserving("cq-a", 1)
+		createWorkloads("cq-b", 1, "1")
+		expectPending("cq-b", 1)
+
+		ginkgo.By("cq-b preempts cq-a once ch-a's history is large enough")
+		behavioral.ExpectPreemptedWorkloadsTotalMetric("cq-b", "InCohortFairSharing", 1)
+		integration.FinishEvictionOfWorkloadsInCQ(ctx, k8sClient, cqA, 1)
+		expectReserving("cq-b", 1)
 	})
 })

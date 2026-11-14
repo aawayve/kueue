@@ -19,6 +19,7 @@ package config
 import (
 	"time"
 
+	apimachineryvalidation "k8s.io/apimachinery/pkg/api/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
@@ -30,8 +31,6 @@ var (
 	fsHistoricalBorrowingPath = field.NewPath("fairSharing", "historicalBorrowing")
 )
 
-// validateFairSharingStrategy validates the DRS strategy and its historical
-// borrowing parameters.
 func validateFairSharingStrategy(fs *configapi.FairSharing) field.ErrorList {
 	var allErrs field.ErrorList
 	switch fs.Strategy {
@@ -50,17 +49,23 @@ func validateFairSharingStrategy(fs *configapi.FairSharing) field.ErrorList {
 				"required when strategy is HistoricalBorrowing"))
 		} else {
 			hb := fs.HistoricalBorrowing
-			if hb.BorrowingHalfLifeTime.Duration <= 0 {
+			switch {
+			case hb.BorrowingHalfLifeTime.Duration == 0:
 				allErrs = append(allErrs, field.Required(fsHistoricalBorrowingPath.Child("borrowingHalfLifeTime"),
 					"required when strategy is HistoricalBorrowing"))
+			case hb.BorrowingHalfLifeTime.Duration < 0:
+				allErrs = append(allErrs, field.Invalid(fsHistoricalBorrowingPath.Child("borrowingHalfLifeTime"),
+					hb.BorrowingHalfLifeTime, apimachineryvalidation.IsNegativeErrorMsg))
 			}
 			if hb.BorrowingSamplingInterval.Duration < time.Second {
 				allErrs = append(allErrs, field.Invalid(fsHistoricalBorrowingPath.Child("borrowingSamplingInterval"),
-					hb.BorrowingSamplingInterval.String(), "must be at least 1s"))
+					hb.BorrowingSamplingInterval, "must be at least 1s"))
 			}
-			if k := hb.BorrowingHistoryWeight; k != nil && (k.CmpInt64(0) < 0 || k.CmpInt64(10) > 0) {
-				allErrs = append(allErrs, field.Invalid(fsHistoricalBorrowingPath.Child("borrowingHistoryWeight"),
-					k.String(), "must be in the range [0, 10]"))
+			if k := hb.BorrowingHistoryWeight; k != nil {
+				if f := k.AsApproximateFloat64(); k.Sign() < 0 || !(f >= 0 && f <= 10) || k.CmpInt64(10) > 0 {
+					allErrs = append(allErrs, field.Invalid(fsHistoricalBorrowingPath.Child("borrowingHistoryWeight"),
+						*k, "must be in the range [0, 10]"))
+				}
 			}
 		}
 	default:

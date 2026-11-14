@@ -111,6 +111,7 @@ func managerAndSchedulerSetupWithFairSharing(
 			mgr.GetClient(),
 			schdcache.WithFairSharing(fairsharing.Enabled(fairSharing)),
 			schdcache.WithAdmissionFairSharing(admissionFairSharing),
+			schdcache.WithResourceMetrics(true),
 			schdcache.HistoricalBorrowingOption(fairSharing),
 			schdcache.WithDRABackedResources(draBackedResources),
 		)

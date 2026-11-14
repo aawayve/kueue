@@ -29,7 +29,6 @@ import (
 // as borrowing.
 const catchupPoolCores = 100
 
-// bothCQs are the two competing ClusterQueues used by the catch-up simulations.
 var bothCQs = []kueue.ClusterQueueReference{"cqA", "cqB"}
 
 // allocateContendedPool resets both CQs' cpu usage, then greedily assigns the
@@ -108,7 +107,6 @@ func convergeAndExpectWeightProportional(t *testing.T, cache *Cache, wA, wB floa
 	}
 }
 
-// weightCases are the fair-weight splits exercised by the simulation scenarios.
 var weightCases = map[string]struct{ wA, wB float64 }{
 	"equal 50/50": {wA: 1, wB: 1},
 	"split 30/70": {wA: 3, wB: 7},

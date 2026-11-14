@@ -73,7 +73,7 @@ type HistoricalBorrowingStatus struct {
 	// borrowedResources is the decayed borrowing average per resource name, in the
 	// same units as the resource's quota.
 	// +required
-	BorrowedResources corev1.ResourceList `json:"borrowedResources"`
+	BorrowedResources corev1.ResourceList `json:"borrowedResources,omitempty"`
 
 	// lastUpdate is the time borrowedResources was last sampled. It is used to
 	// apply decay for the elapsed time since the previous sample, including time

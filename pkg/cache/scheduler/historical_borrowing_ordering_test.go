@@ -26,13 +26,13 @@ import (
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 )
 
-// TestHistoricalBorrowingPenalisesRememberedBorrower verifies that a node with
+// TestHistoricalBorrowingPenalizesRememberedBorrower verifies that a node with
 // remembered borrowing ranks worse than a lower-history peer: higher DRS
 // (preempted first) and higher weighted share (admitted last). It covers a CQ
 // against an idle sibling, two CQs with equal current borrowing differing only
 // in history (the additive-vs-max distinguisher), and the same at cohort
 // granularity.
-func TestHistoricalBorrowingPenalisesRememberedBorrower(t *testing.T) {
+func TestHistoricalBorrowingPenalizesRememberedBorrower(t *testing.T) {
 	cases := map[string]struct {
 		setup        func(t *testing.T) (worse, better DRS)
 		betterIsZero bool
@@ -68,7 +68,7 @@ func TestHistoricalBorrowingPenalisesRememberedBorrower(t *testing.T) {
 				root := utiltestingapi.MakeCohort("root").
 					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource("cpu", "100").Obj()).
 					Obj()
-				cache := New(utiltesting.NewFakeClient(), WithFairSharing(true), WithHistoricalBorrowing(historicalBorrowingCfg()))
+				cache := New(utiltesting.NewFakeClient(), WithFairSharing(true), withHistoricalBorrowing(historicalBorrowingCfg()))
 				if err := cache.AddOrUpdateCohort(root); err != nil {
 					t.Fatalf("AddOrUpdateCohort root: %v", err)
 				}

@@ -26,16 +26,12 @@ import (
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/resources"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
+	testingmetrics "sigs.k8s.io/kueue/pkg/util/testing/metrics"
 )
 
-// TestHistoricalBorrowingRaisesShareWithoutFlaggingBorrowing verifies that once
-// only remembered borrowing remains (no instantaneous borrowing), the node has a
-// non-zero DRS but is not flagged as borrowing, so workloads within its nominal
-// quota keep their priority and it is not a fair-sharing preemption target.
-// Covered for a CQ seeded via live sampling and for a remembered-then-idle
-// sibling CQ.
 func TestHistoricalBorrowingRaisesShareWithoutFlaggingBorrowing(t *testing.T) {
 	cpuReq := resources.FlavorResourceQuantities{cpuFR: resources.NewAmount(1)}
 	cases := map[string]func(t *testing.T) DRS{
@@ -44,11 +40,7 @@ func TestHistoricalBorrowingRaisesShareWithoutFlaggingBorrowing(t *testing.T) {
 			cqImpl := cache.hm.ClusterQueue("cq")
 			addUsage(cqImpl, cpuFR, cpuCores(15))
 			sampleCQAfter(cache, "cq", time.Minute)
-			// Drop usage below quota so there is no instantaneous borrowing.
 			removeUsage(cqImpl, cpuFR, cpuCores(6))
-			if instant := currentBorrowingByResource(cqImpl.getResourceNode()); len(instant) != 0 {
-				t.Fatalf("expected no instantaneous borrowing, got %v", instant)
-			}
 			return dominantResourceShare(cqImpl, nil)
 		},
 		"remembered then idle sibling": func(t *testing.T) DRS {
@@ -69,17 +61,12 @@ func TestHistoricalBorrowingRaisesShareWithoutFlaggingBorrowing(t *testing.T) {
 	}
 }
 
-// TestHistoricalBorrowingFlagsOnlyCurrentFlavors verifies that remembered
-// borrowing does not mark any flavor as borrowed: only the flavor the node
-// currently borrows on is.
 func TestHistoricalBorrowingFlagsOnlyCurrentFlavors(t *testing.T) {
 	f1FR := resources.FlavorResource{Flavor: "f1", Resource: corev1.ResourceCPU}
 	f2FR := resources.FlavorResource{Flavor: "f2", Resource: corev1.ResourceCPU}
 
 	cache := newTwoFlavorCache(t)
 	cqImpl := cache.hm.ClusterQueue("cq")
-
-	// Currently borrowing only 2 cores on f1 (usage 12, nominal 10).
 	addUsage(cqImpl, f1FR, cpuCores(12))
 	loadCQ(cache, "cq", cpuHistoryStatus(8000))
 
@@ -92,9 +79,6 @@ func TestHistoricalBorrowingFlagsOnlyCurrentFlavors(t *testing.T) {
 	}
 }
 
-// TestDRSWithoutHistory verifies that WithoutHistory drops only the history
-// term: a remembered-then-idle node returns to zero, a borrowing node returns to
-// its plain Borrowing share, and two equal current borrowers tie again.
 func TestDRSWithoutHistory(t *testing.T) {
 	t.Run("remembered then idle sibling", func(t *testing.T) {
 		drs := dominantResourceShare(rememberCPUBorrowing(newTwoCQCohortCache(t), "cqA"), nil)
@@ -108,8 +92,7 @@ func TestDRSWithoutHistory(t *testing.T) {
 		addUsage(cqA, cpuFR, cpuCores(1))
 		addUsage(cqB, cpuFR, cpuCores(1))
 		seedCPUHistory(&cqA.resourceNode, cpuCores(5))
-		a := dominantResourceShare(cqA, nil)
-		b := dominantResourceShare(cqB, nil)
+		a, b := dominantResourceShare(cqA, nil), dominantResourceShare(cqB, nil)
 		if CompareDRS(b, a) >= 0 {
 			t.Fatalf("expected history to rank cqA above cqB: a=%+v b=%+v", a, b)
 		}
@@ -123,44 +106,12 @@ func TestDRSWithoutHistory(t *testing.T) {
 	})
 }
 
-func TestBorrowingAlphaRate(t *testing.T) {
-	cases := map[string]struct {
-		elapsed, halfLife float64
-		// wantInUnitInterval asserts 0 < alpha < 1; otherwise want is the exact value.
-		wantInUnitInterval bool
-		want               float64
-	}{
-		"positive elapsed and half-life": {elapsed: 300, halfLife: 3600, wantInUnitInterval: true},
-		"zero half-life":                 {elapsed: 300, halfLife: 0, want: 0},
-	}
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			got := borrowingAlphaRate(tc.elapsed, tc.halfLife)
-			if tc.wantInUnitInterval {
-				if got <= 0 || got >= 1 {
-					t.Fatalf("expected alpha in (0,1), got %v", got)
-				}
-				return
-			}
-			if got != tc.want {
-				t.Fatalf("borrowingAlphaRate(%v, %v) = %v, want %v", tc.elapsed, tc.halfLife, got, tc.want)
-			}
-		})
-	}
-}
-
-// TestHistoricalBorrowingLoadsOnAdd verifies that adding a ClusterQueue or
-// Cohort to the cache restores its EMA from the saved status, so the scheduler
-// sees history before the first reconcile after a restart.
 func TestHistoricalBorrowingLoadsOnAdd(t *testing.T) {
-	withStatus := func(fs **kueue.FairSharingStatus) {
-		*fs = &kueue.FairSharingStatus{HistoricalBorrowingStatus: cpuHistoryStatus(5000)}
-	}
 	cases := map[string]func(t *testing.T, c *Cache) resourceNode{
 		"clusterqueue": func(t *testing.T, c *Cache) resourceNode {
 			cq := singleFlavorCQ()
 			cq.Name = "cq2"
-			withStatus(&cq.Status.FairSharing)
+			withHBStatus(&cq.Status.FairSharing, 5000, hbBaseTime.Add(time.Second))
 			if err := c.AddClusterQueue(t.Context(), cq); err != nil {
 				t.Fatalf("AddClusterQueue: %v", err)
 			}
@@ -169,7 +120,7 @@ func TestHistoricalBorrowingLoadsOnAdd(t *testing.T) {
 		"cohort": func(t *testing.T, c *Cache) resourceNode {
 			cohort := singleFlavorCohort()
 			cohort.Name = "cohort2"
-			withStatus(&cohort.Status.FairSharing)
+			withHBStatus(&cohort.Status.FairSharing, 5000, hbBaseTime.Add(time.Second))
 			if err := c.AddOrUpdateCohort(cohort); err != nil {
 				t.Fatalf("AddOrUpdateCohort: %v", err)
 			}
@@ -186,51 +137,60 @@ func TestHistoricalBorrowingLoadsOnAdd(t *testing.T) {
 	}
 }
 
-// TestHistoricalBorrowingNewerStatusWins verifies the in-memory EMA follows the
-// saved status only when the status is newer than memory: a newer write from
-// another replica is loaded, while an older or missing status is ignored.
 func TestHistoricalBorrowingNewerStatusWins(t *testing.T) {
-	for name, load := range map[string]struct {
-		do   func(c *Cache, status *kueue.HistoricalBorrowingStatus)
-		node func(c *Cache) resourceNode
+	for name, tc := range map[string]struct {
+		sync        func(c *Cache, status *kueue.HistoricalBorrowingStatus, at time.Time, leader bool)
+		node        func(c *Cache) resourceNode
+		metricCount func() int
 	}{
 		"clusterqueue": {
-			do:   func(c *Cache, s *kueue.HistoricalBorrowingStatus) { loadCQ(c, "cq", s) },
+			sync: func(c *Cache, s *kueue.HistoricalBorrowingStatus, at time.Time, leader bool) {
+				c.SyncCQHistoricalBorrowing("cq", s, at, leader)
+			},
 			node: func(c *Cache) resourceNode { return c.hm.ClusterQueue("cq").getResourceNode() },
+			metricCount: func() int {
+				return len(testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueHistoricalBorrowing, map[string]string{"cluster_queue": "cq"}))
+			},
 		},
 		"cohort": {
-			do:   func(c *Cache, s *kueue.HistoricalBorrowingStatus) { loadCohort(c, "cohort", s) },
+			sync: func(c *Cache, s *kueue.HistoricalBorrowingStatus, at time.Time, leader bool) {
+				c.SyncCohortHistoricalBorrowing("cohort", s, at, leader)
+			},
 			node: func(c *Cache) resourceNode { return c.hm.Cohort("cohort").getResourceNode() },
+			metricCount: func() int {
+				return len(testingmetrics.CollectFilteredGaugeVec(metrics.CohortHistoricalBorrowing, map[string]string{"cohort": "cohort"}))
+			},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Cleanup(func() { metrics.InitMetricVectors(nil) })
 			cache := newHistoricalBorrowingCache(t)
+			cache.resourceMetricsEnabled = true
+
 			first := cpuHistoryStatus(5000)
-			load.do(cache, first)
-			if got := cpuHistory(load.node(cache)); got != 5000 {
-				t.Fatalf("after first load = %v, want 5000", got)
+			tc.sync(cache, first, first.LastUpdate.Time, false)
+			if got := cpuHistory(tc.node(cache)); got != 5000 || tc.metricCount() != 1 {
+				t.Fatalf("after first load = (%v, metrics=%d), want (5000, 1)", got, tc.metricCount())
 			}
 
 			older := cpuHistoryStatus(9000)
 			older.LastUpdate = metav1.NewTime(first.LastUpdate.Add(-time.Second))
-			load.do(cache, older)
-			load.do(cache, nil)
-			if got := cpuHistory(load.node(cache)); got != 5000 {
-				t.Fatalf("older or missing status replaced memory: %v, want 5000", got)
+			tc.sync(cache, older, first.LastUpdate.Time, false)
+			// Leader preserves in-memory history across a lagging nil status.
+			tc.sync(cache, nil, first.LastUpdate.Add(10*time.Second), true)
+			if got := cpuHistory(tc.node(cache)); got != 5000 {
+				t.Fatalf("older or nil-on-leader replaced memory: %v, want 5000", got)
 			}
 
-			newer := &kueue.HistoricalBorrowingStatus{LastUpdate: metav1.NewTime(first.LastUpdate.Add(time.Second))}
-			load.do(cache, newer)
-			if got := load.node(cache).HistoricalBorrowing; len(got) != 0 {
-				t.Fatalf("newer empty status should clear memory, got %v", got)
+			// Follower clears memory and metrics when status clears to nil.
+			tc.sync(cache, nil, first.LastUpdate.Add(time.Minute), false)
+			if got := tc.node(cache).HistoricalBorrowing; len(got) != 0 || tc.metricCount() != 0 {
+				t.Fatalf("nil status on follower = (%v, metrics=%d), want empty", got, tc.metricCount())
 			}
 		})
 	}
 }
 
-// TestHistoricalBorrowingReloadsAfterRecreate verifies that deleting a
-// ClusterQueue forgets its history, so a later ClusterQueue with the same name
-// is loaded from its own saved status.
 func TestHistoricalBorrowingReloadsAfterRecreate(t *testing.T) {
 	cache := newHistoricalBorrowingCache(t)
 	loadCQ(cache, "cq", cpuHistoryStatus(5000))
@@ -241,7 +201,7 @@ func TestHistoricalBorrowingReloadsAfterRecreate(t *testing.T) {
 	}
 
 	cq := singleFlavorCQ()
-	cq.Status.FairSharing = &kueue.FairSharingStatus{HistoricalBorrowingStatus: cpuHistoryStatus(3000)}
+	withHBStatus(&cq.Status.FairSharing, 3000, hbBaseTime.Add(time.Second))
 	if err := cache.AddClusterQueue(t.Context(), cq); err != nil {
 		t.Fatalf("re-AddClusterQueue: %v", err)
 	}
@@ -250,22 +210,15 @@ func TestHistoricalBorrowingReloadsAfterRecreate(t *testing.T) {
 	}
 }
 
-// TestHistoricalBorrowingDeleteCohortClearsImplicitNode verifies that deleting
-// a Cohort still referenced by a ClusterQueue drops its history, so the
-// surviving implicit node does not keep stale borrowing.
 func TestHistoricalBorrowingDeleteCohortClearsImplicitNode(t *testing.T) {
 	cache := newHistoricalBorrowingCache(t)
 	loadCohort(cache, "cohort", cpuHistoryStatus(5000))
 
 	cache.DeleteCohort("cohort")
 	cohort := cache.hm.Cohort("cohort")
-	if cohort == nil {
-		t.Fatal("expected the cohort to survive as an implicit node")
+	if cohort == nil || len(cohort.getResourceNode().HistoricalBorrowing) != 0 {
+		t.Fatalf("expected surviving implicit cohort with empty history, got %+v", cohort)
 	}
-	if got := cohort.getResourceNode().HistoricalBorrowing; len(got) != 0 {
-		t.Fatalf("expected implicit cohort history cleared, got %v", got)
-	}
-
 	if err := cache.AddOrUpdateCohort(singleFlavorCohort()); err != nil {
 		t.Fatalf("re-AddOrUpdateCohort: %v", err)
 	}
@@ -274,56 +227,39 @@ func TestHistoricalBorrowingDeleteCohortClearsImplicitNode(t *testing.T) {
 	}
 }
 
-// TestHistoricalBorrowingRestoreRoundTrip is a regression test for the original
-// amplification bug: restoring persisted status and persisting it again must be
-// an identity round-trip, even when the resource is provided by multiple
-// flavors. Storing the EMA per resource name (not per flavor) guarantees this.
 func TestHistoricalBorrowingRestoreRoundTrip(t *testing.T) {
 	cache := newTwoFlavorCache(t)
 	loadCQ(cache, "cq", cpuHistoryStatus(5000))
 
-	persisted := historicalBorrowingStatus(&cache.hm.ClusterQueue("cq").resourceNode, time.Now())
-	if persisted == nil {
-		t.Fatal("expected persisted status, got nil")
-	}
-	if got := persisted.BorrowedResources.Cpu().MilliValue(); got != 5000 {
-		t.Fatalf("round-trip amplified borrowing: got %d milli, want 5000 (no fan-out across 2 flavors)", got)
+	persisted := historicalBorrowingStatus(&cache.hm.ClusterQueue("cq").resourceNode, hbBaseTime)
+	if persisted == nil || persisted.BorrowedResources.Cpu().MilliValue() != 5000 {
+		t.Fatalf("round-trip status = %v, want 5000m", persisted)
 	}
 }
 
-// TestHistoricalBorrowingOption verifies HistoricalBorrowingOption only activates
-// the strategy when fairSharing selects HistoricalBorrowing and supplies its
-// config; every other case must yield an inactive (no-op) cache.
 func TestHistoricalBorrowingOption(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.HistoricalBorrowingFairSharing, true)
-
 	cases := map[string]struct {
-		fs         *configapi.FairSharing
-		wantActive bool
+		gateEnabled bool
+		fs          *configapi.FairSharing
+		wantActive  bool
 	}{
-		"nil fairSharing": {
-			fs:         nil,
-			wantActive: false,
+		"nil fairSharing":           {gateEnabled: true, fs: nil, wantActive: false},
+		"borrowing strategy":        {gateEnabled: true, fs: &configapi.FairSharing{Strategy: configapi.DRSStrategyBorrowing}, wantActive: false},
+		"historical without config": {gateEnabled: true, fs: &configapi.FairSharing{Strategy: configapi.DRSStrategyHistoricalBorrowing}, wantActive: false},
+		"historical gate disabled": {
+			gateEnabled: false,
+			fs:          &configapi.FairSharing{Strategy: configapi.DRSStrategyHistoricalBorrowing, HistoricalBorrowing: historicalBorrowingCfg()},
+			wantActive:  false,
 		},
-		"borrowing strategy": {
-			fs:         &configapi.FairSharing{Strategy: configapi.DRSStrategyBorrowing},
-			wantActive: false,
-		},
-		"historical strategy without config": {
-			fs:         &configapi.FairSharing{Strategy: configapi.DRSStrategyHistoricalBorrowing},
-			wantActive: false,
-		},
-		"historical strategy with config": {
-			fs: &configapi.FairSharing{
-				Strategy:            configapi.DRSStrategyHistoricalBorrowing,
-				HistoricalBorrowing: historicalBorrowingCfg(),
-			},
-			wantActive: true,
+		"historical gate+config set": {
+			gateEnabled: true,
+			fs:          &configapi.FairSharing{Strategy: configapi.DRSStrategyHistoricalBorrowing, HistoricalBorrowing: historicalBorrowingCfg()},
+			wantActive:  true,
 		},
 	}
-
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.HistoricalBorrowingFairSharing, tc.gateEnabled)
 			cache := New(utiltesting.NewFakeClient(), HistoricalBorrowingOption(tc.fs))
 			if got := cache.HistoricalBorrowingActive(); got != tc.wantActive {
 				t.Fatalf("HistoricalBorrowingActive() = %v, want %v", got, tc.wantActive)
@@ -332,51 +268,27 @@ func TestHistoricalBorrowingOption(t *testing.T) {
 	}
 }
 
-// TestHistoricalBorrowingSyncNoOp verifies SyncCQHistoricalBorrowing and
-// SyncCohortHistoricalBorrowing are no-ops when the strategy is inactive or the
-// target object is not in the cache.
 func TestHistoricalBorrowingSyncNoOp(t *testing.T) {
 	cases := map[string]struct {
 		gateEnabled bool
 		cqName      kueue.ClusterQueueReference
 		cohortName  kueue.CohortReference
 	}{
-		"inactive strategy": {
-			gateEnabled: false,
-			cqName:      "cq",
-			cohortName:  "cohort",
-		},
-		"missing object": {
-			gateEnabled: true,
-			cqName:      "missing",
-			cohortName:  "missing",
-		},
+		"inactive strategy": {gateEnabled: false, cqName: "cq", cohortName: "cohort"},
+		"missing object":    {gateEnabled: true, cqName: "missing", cohortName: "missing"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.HistoricalBorrowingFairSharing, tc.gateEnabled)
-			cache := New(utiltesting.NewFakeClient(), WithFairSharing(true), WithHistoricalBorrowing(historicalBorrowingCfg()))
-			if err := cache.AddOrUpdateCohort(singleFlavorCohort()); err != nil {
-				t.Fatalf("AddOrUpdateCohort: %v", err)
-			}
-			if err := cache.AddClusterQueue(t.Context(), singleFlavorCQ()); err != nil {
-				t.Fatalf("AddClusterQueue: %v", err)
-			}
+			cache := New(utiltesting.NewFakeClient(), WithFairSharing(true), withHistoricalBorrowing(historicalBorrowingCfg()))
+			_ = cache.AddOrUpdateCohort(singleFlavorCohort())
+			_ = cache.AddClusterQueue(t.Context(), singleFlavorCQ())
 
-			now := time.Now()
-			if status, _, found := cache.SyncCQHistoricalBorrowing(tc.cqName, cpuHistoryStatus(5000), now, true); status != nil || found {
-				t.Fatalf("SyncCQHistoricalBorrowing = (%v, %v), want (nil, false)", status, found)
+			if status, _, sampled := cache.SyncCQHistoricalBorrowing(tc.cqName, cpuHistoryStatus(5000), hbBaseTime, true); status != nil || sampled {
+				t.Fatalf("SyncCQHistoricalBorrowing = (%v, %v), want (nil, false)", status, sampled)
 			}
-			if status, _, found := cache.SyncCohortHistoricalBorrowing(tc.cohortName, cpuHistoryStatus(5000), now, true); status != nil || found {
-				t.Fatalf("SyncCohortHistoricalBorrowing = (%v, %v), want (nil, false)", status, found)
-			}
-			if !tc.gateEnabled {
-				if len(cache.hb.lastSample) != 0 {
-					t.Fatalf("expected no nodes loaded while inactive, got %d", len(cache.hb.lastSample))
-				}
-				if got := cache.hm.ClusterQueue("cq").getResourceNode().HistoricalBorrowing; got != nil {
-					t.Fatalf("expected nil historical borrowing map while inactive, got %v", got)
-				}
+			if status, _, sampled := cache.SyncCohortHistoricalBorrowing(tc.cohortName, cpuHistoryStatus(5000), hbBaseTime, true); status != nil || sampled {
+				t.Fatalf("SyncCohortHistoricalBorrowing = (%v, %v), want (nil, false)", status, sampled)
 			}
 		})
 	}

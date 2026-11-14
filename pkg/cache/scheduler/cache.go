@@ -513,7 +513,7 @@ func (c *Cache) AddClusterQueue(ctx context.Context, cq *kueue.ClusterQueue) err
 	if err != nil {
 		return err
 	}
-	c.loadHistoricalBorrowingOnAddLocked(historicalSeededKey("cq", cq.Name), &cqImpl.resourceNode, cq.Status.FairSharing)
+	c.loadCQHistoricalBorrowingOnAddLocked(cqImpl, cq.Status.FairSharing)
 
 	// On controller restart, an add ClusterQueue event may come after
 	// add queue and workload, so here we explicitly list and add existing queues
@@ -656,6 +656,7 @@ func (c *Cache) ResyncCohortGaugeMetrics(log logr.Logger, cohortName kueue.Cohor
 		}
 		metrics.ReportCohortWeightedShare(cohort.Name, weightedShare, customLabelValues, c.roleTracker)
 	}
+	c.reportCohortHistoricalBorrowingValues(cohort)
 }
 
 func (c *Cache) DeleteClusterQueue(cq *kueue.ClusterQueue) {
@@ -692,7 +693,7 @@ func (c *Cache) DeleteClusterQueue(cq *kueue.ClusterQueue) {
 	parent := curCq.Parent()
 
 	c.hm.DeleteClusterQueue(cqName)
-	delete(c.hb.lastSample, historicalSeededKey("cq", string(cqName)))
+	c.forgetCQHistoricalBorrowingLocked(cqName)
 	metrics.ClearCacheMetrics(cq.Name)
 	if features.Enabled(features.MetricsForCohorts) {
 		metrics.ClearClusterQueueInfo(cqName)
@@ -713,7 +714,7 @@ func (c *Cache) AddOrUpdateCohort(apiCohort *kueue.Cohort) error {
 	cohortName := kueue.CohortReference(apiCohort.Name)
 	c.hm.AddCohort(cohortName)
 	cohort := c.hm.Cohort(cohortName)
-	c.loadHistoricalBorrowingOnAddLocked(historicalSeededKey("cohort", apiCohort.Name), &cohort.resourceNode, apiCohort.Status.FairSharing)
+	c.loadCohortHistoricalBorrowingOnAddLocked(cohort, apiCohort.Status.FairSharing)
 	wasCyclic := hierarchy.HasCycle(cohort)
 	oldParent := cohort.Parent()
 	c.hm.UpdateCohortEdge(cohortName, apiCohort.Spec.ParentName)

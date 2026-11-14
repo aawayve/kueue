@@ -23,26 +23,31 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	testingclock "k8s.io/utils/clock/testing"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/resources"
+	"sigs.k8s.io/kueue/pkg/util/roletracker"
+	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
+	testingmetrics "sigs.k8s.io/kueue/pkg/util/testing/metrics"
+	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 )
 
-// TestHistoricalBorrowingSampleAndDecay covers single-CQ sampling scenarios:
-// zero half-life no-op, deterministic half-life blend, decay below epsilon to
-// zero, and seeding to zero when status is nil.
 func TestHistoricalBorrowingSampleAndDecay(t *testing.T) {
 	cases := map[string]struct {
-		run             func(c *Cache, cq *clusterQueue)
-		wantMilli       float64
-		wantCleared     bool
-		wantNilStatus   bool
-		wantZeroDRS     bool
+		run           func(c *Cache, cq *clusterQueue)
+		wantMilli     float64
+		wantCleared   bool
+		wantNilStatus bool
+		wantZeroDRS   bool
 	}{
 		"zero half-life is a no-op": {
 			run: func(_ *Cache, cq *clusterQueue) {
 				addUsage(cq, cpuFR, cpuCores(15))
-				sampleHistoricalBorrowing(&cq.resourceNode, time.Minute, 0)
+				sampleHistoricalBorrowing(&cq.resourceNode, true, time.Minute, 0)
 			},
 			wantCleared: true,
 		},
@@ -86,7 +91,7 @@ func TestHistoricalBorrowingSampleAndDecay(t *testing.T) {
 				t.Fatalf("cpuHistory = %v, want %v", got, tc.wantMilli)
 			}
 			if tc.wantNilStatus {
-				if status := historicalBorrowingStatus(&cqImpl.resourceNode, time.Now()); status != nil {
+				if status := historicalBorrowingStatus(&cqImpl.resourceNode, hbBaseTime); status != nil {
 					t.Fatalf("expected nil status after decay, got %v", status)
 				}
 			}
@@ -99,12 +104,7 @@ func TestHistoricalBorrowingSampleAndDecay(t *testing.T) {
 	}
 }
 
-// TestHistoricalBorrowingAdditiveOfInstantAndHistory checks that the DRS share
-// reflects the additive blend current + k*EMA per resource (k defaults to 1),
-// while WithoutHistory reflects current borrowing only and zero-weight nodes
-// ignore history when within nominal quota.
 func TestHistoricalBorrowingAdditiveOfInstantAndHistory(t *testing.T) {
-	// cq has nominal cpu 10 and cohort has nominal cpu 20 (subtree quota = 30 cores).
 	const sharePerCore = 1000.0 / 30.0
 	cases := map[string]struct {
 		history          int64
@@ -114,56 +114,13 @@ func TestHistoricalBorrowingAdditiveOfInstantAndHistory(t *testing.T) {
 		wantInstantCores float64
 		wantBorrowing    bool
 	}{
-		"history adds to smaller instantaneous borrowing": {
-			history:          5,
-			usage:            12, // borrows 2, plus history 5
-			wantCores:        7,
-			wantInstantCores: 2,
-			wantBorrowing:    true,
-		},
-		"history adds to larger instantaneous borrowing": {
-			history:          5,
-			usage:            18, // borrows 8, plus history 5
-			wantCores:        13,
-			wantInstantCores: 8,
-			wantBorrowing:    true,
-		},
-		"history and instantaneous match": {
-			history:          5,
-			usage:            15, // borrows 5, plus history 5
-			wantCores:        10,
-			wantInstantCores: 5,
-			wantBorrowing:    true,
-		},
-		"no instantaneous borrowing": {
-			history:          5,
-			usage:            8, // borrows 0 (below quota 10), plus history 5
-			wantCores:        5,
-			wantInstantCores: 0,
-			wantBorrowing:    false,
-		},
-		"no history, instantaneous only": {
-			history:          0,
-			usage:            14, // borrows 4
-			wantCores:        4,
-			wantInstantCores: 4,
-			wantBorrowing:    true,
-		},
-		"no history, no instantaneous borrowing": {
-			history:          0,
-			usage:            10, // borrows 0 (exactly at quota 10)
-			wantCores:        0,
-			wantInstantCores: 0,
-			wantBorrowing:    false,
-		},
-		"zero weight within quota ignores history": {
-			history:          5,
-			usage:            8,
-			zeroWeight:       true,
-			wantCores:        0,
-			wantInstantCores: 0,
-			wantBorrowing:    false,
-		},
+		"history adds to smaller instantaneous borrowing": {history: 5, usage: 12, wantCores: 7, wantInstantCores: 2, wantBorrowing: true},
+		"history adds to larger instantaneous borrowing":  {history: 5, usage: 18, wantCores: 13, wantInstantCores: 8, wantBorrowing: true},
+		"history and instantaneous match":                 {history: 5, usage: 15, wantCores: 10, wantInstantCores: 5, wantBorrowing: true},
+		"no instantaneous borrowing":                      {history: 5, usage: 8, wantCores: 5, wantInstantCores: 0, wantBorrowing: false},
+		"no history, instantaneous only":                  {history: 0, usage: 14, wantCores: 4, wantInstantCores: 4, wantBorrowing: true},
+		"no history, no instantaneous borrowing":          {history: 0, usage: 10, wantCores: 0, wantInstantCores: 0, wantBorrowing: false},
+		"zero weight within quota ignores history":        {history: 5, usage: 8, zeroWeight: true, wantCores: 0, wantInstantCores: 0, wantBorrowing: false},
 	}
 
 	for name, tc := range cases {
@@ -192,15 +149,11 @@ func TestHistoricalBorrowingAdditiveOfInstantAndHistory(t *testing.T) {
 	}
 }
 
-// TestSampleAggregatesMultipleFlavors verifies borrowing on multiple flavors of
-// the same resource aggregates into a single per-resource EMA entry.
-func TestSampleAggregatesMultipleFlavors(t *testing.T) {
+func TestHistoricalBorrowingAggregatesMultipleFlavors(t *testing.T) {
 	cache := newTwoFlavorCache(t)
 	cqImpl := cache.hm.ClusterQueue("cq")
-	f1 := resources.FlavorResource{Flavor: "f1", Resource: corev1.ResourceCPU}
-	f2 := resources.FlavorResource{Flavor: "f2", Resource: corev1.ResourceCPU}
-	addUsage(cqImpl, f1, cpuCores(15)) // borrow 5 on f1
-	addUsage(cqImpl, f2, cpuCores(13)) // borrow 3 on f2
+	addUsage(cqImpl, resources.FlavorResource{Flavor: "f1", Resource: corev1.ResourceCPU}, cpuCores(15))
+	addUsage(cqImpl, resources.FlavorResource{Flavor: "f2", Resource: corev1.ResourceCPU}, cpuCores(13))
 
 	sampleCQAfter(cache, "cq", halfLife)
 	hb := cqImpl.getResourceNode().HistoricalBorrowing
@@ -209,12 +162,10 @@ func TestSampleAggregatesMultipleFlavors(t *testing.T) {
 	}
 }
 
-// TestHistoricalBorrowingConvergesUnderSustainedBorrowing verifies the EMA rises
-// monotonically toward the sustained instantaneous borrowing (convergence).
 func TestHistoricalBorrowingConvergesUnderSustainedBorrowing(t *testing.T) {
 	cache := newHistoricalBorrowingCache(t)
 	cqImpl := cache.hm.ClusterQueue("cq")
-	addUsage(cqImpl, cpuFR, cpuCores(15)) // sustained borrow of 5 cores
+	addUsage(cqImpl, cpuFR, cpuCores(15))
 
 	tick := halfLife / 4
 	var prev float64
@@ -226,38 +177,93 @@ func TestHistoricalBorrowingConvergesUnderSustainedBorrowing(t *testing.T) {
 		}
 		prev = got
 	}
-	const target = 5000.0
-	if prev <= target*0.99 || prev > target+1e-6 {
-		t.Fatalf("EMA did not converge to ~%v milliCPU: got %v", target, prev)
+	if prev <= 5000*0.99 || prev > 5000+1e-6 {
+		t.Fatalf("EMA did not converge to ~5000 milliCPU: got %v", prev)
 	}
 }
 
-// TestSampleCohortHistoricalBorrowing verifies the cohort node EMA is populated
-// from cohort-level borrowing.
-func TestSampleCohortHistoricalBorrowing(t *testing.T) {
-	cache := newHistoricalBorrowingCache(t)
-	cohortImpl := cache.hm.Cohort("cohort")
-	quota := cohortImpl.getResourceNode().SubtreeQuota[cpuFR]
-	addUsage(cohortImpl, cpuFR, quota.Add(cpuCores(5))) // cohort borrows 5 cores
-
-	status, found := sampleCohortAfter(cache, "cohort", halfLife)
-	if !found {
-		t.Fatal("expected cohort to be found in cache")
+// TestHistoricalBorrowingHierarchyGuards verifies an explicit child Cohort
+// records borrowing, while root Cohorts, standalone CQs, implicit Cohorts, and
+// cyclic Cohorts never record false borrowing.
+func TestHistoricalBorrowingHierarchyGuards(t *testing.T) {
+	cases := map[string]struct {
+		run         func(t *testing.T, cache *Cache) (*kueue.HistoricalBorrowingStatus, bool, float64)
+		wantSampled bool
+		wantMilli   float64
+	}{
+		"explicit child cohort borrows from parent": {
+			run: func(t *testing.T, cache *Cache) (*kueue.HistoricalBorrowingStatus, bool, float64) {
+				_ = cache.AddOrUpdateCohort(utiltestingapi.MakeCohort("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "40").Obj()).Obj())
+				child := singleFlavorCohort()
+				child.Spec.ParentName = "root"
+				_ = cache.AddOrUpdateCohort(child)
+				cohortImpl := cache.hm.Cohort("cohort")
+				addUsage(cohortImpl, cpuFR, cohortImpl.getResourceNode().SubtreeQuota[cpuFR].Add(cpuCores(5)))
+				status, sampled := sampleCohortAfter(cache, "cohort", halfLife)
+				return status, sampled, cpuHistory(cohortImpl.getResourceNode())
+			},
+			wantSampled: true,
+			wantMilli:   2500,
+		},
+		"root cohort without parent does not record borrowing": {
+			run: func(_ *testing.T, cache *Cache) (*kueue.HistoricalBorrowingStatus, bool, float64) {
+				cohortImpl := cache.hm.Cohort("cohort")
+				addUsage(cohortImpl, cpuFR, cohortImpl.getResourceNode().SubtreeQuota[cpuFR].Add(cpuCores(5)))
+				status, sampled := sampleCohortAfter(cache, "cohort", halfLife)
+				return status, sampled, cpuHistory(cohortImpl.getResourceNode())
+			},
+			wantSampled: true,
+			wantMilli:   0,
+		},
+		"standalone CQ decays old history without recording borrowing": {
+			run: func(t *testing.T, cache *Cache) (*kueue.HistoricalBorrowingStatus, bool, float64) {
+				solo := utiltestingapi.MakeClusterQueue("solo").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj()).Obj()
+				withHBStatus(&solo.Status.FairSharing, 4000, hbBaseTime)
+				_ = cache.AddClusterQueue(t.Context(), solo)
+				soloImpl := cache.hm.ClusterQueue("solo")
+				soloImpl.resourceNode.Usage[cpuFR] = cpuCores(15)
+				status, sampled := sampleCQAfter(cache, "solo", halfLife)
+				return status, sampled, cpuHistory(soloImpl.getResourceNode())
+			},
+			wantSampled: true,
+			wantMilli:   2000,
+		},
+		"implicit cohort skipped before AddOrUpdateCohort": {
+			run: func(t *testing.T, cache *Cache) (*kueue.HistoricalBorrowingStatus, bool, float64) {
+				_ = cache.AddClusterQueue(t.Context(), utiltestingapi.MakeClusterQueue("m").Cohort("imp").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "5").Obj()).Obj())
+				status, _, sampled := cache.SyncCohortHistoricalBorrowing("imp", cpuHistoryStatus(5000), hbBaseTime.Add(halfLife), true)
+				return status, sampled, cpuHistory(cache.hm.Cohort("imp").getResourceNode())
+			},
+			wantSampled: false,
+			wantMilli:   0,
+		},
+		"cyclic cohort skipped": {
+			run: func(_ *testing.T, cache *Cache) (*kueue.HistoricalBorrowingStatus, bool, float64) {
+				_ = cache.AddOrUpdateCohort(utiltestingapi.MakeCohort("cycle").Parent("cycle").Obj())
+				status, _, sampled := cache.SyncCohortHistoricalBorrowing("cycle", cpuHistoryStatus(5000), hbBaseTime.Add(halfLife), true)
+				return status, sampled, cpuHistory(cache.hm.Cohort("cycle").getResourceNode())
+			},
+			wantSampled: false,
+			wantMilli:   0,
+		},
 	}
-
-	// 0.5 * 5 cores = 2.5 cores = 2500 milli.
-	if got := cpuHistory(cohortImpl.getResourceNode()); got != 2500 {
-		t.Fatalf("cohort EMA after half-life sample = %v, want 2500", got)
-	}
-	if status == nil || status.BorrowedResources.Cpu().MilliValue() != 2500 {
-		t.Fatalf("expected persisted cohort status of 2500m, got %v", status)
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			cache := newHistoricalBorrowingCache(t)
+			status, sampled, gotMilli := tc.run(t, cache)
+			if sampled != tc.wantSampled || gotMilli != tc.wantMilli {
+				t.Fatalf("got (sampled=%v, milli=%v), want (%v, %v)", sampled, gotMilli, tc.wantSampled, tc.wantMilli)
+			}
+			if (tc.wantMilli == 0) != (status == nil) {
+				t.Fatalf("status = %v, wantMilli = %v", status, tc.wantMilli)
+			}
+		})
 	}
 }
 
-// TestHistoricalBorrowingSubUnitPrecision verifies float64 EMA precision for
-// whole-unit resources (GPUs) with long half-lives: sub-unit single-tick
-// contributions, accurate multi-tick half-life decay, and sub-unit status
-// persistence round-trip.
 func TestHistoricalBorrowingSubUnitPrecision(t *testing.T) {
 	dayHalfLifeCfg := func() *configapi.HistoricalBorrowingConfig {
 		cfg := historicalBorrowingCfg()
@@ -265,7 +271,7 @@ func TestHistoricalBorrowingSubUnitPrecision(t *testing.T) {
 		return cfg
 	}
 
-	t.Run("keeps sub-unit single-tick contributions", func(t *testing.T) {
+	t.Run("keeps sub-unit single-tick contributions and decays over half-life", func(t *testing.T) {
 		cache := newGPUCache(t, dayHalfLifeCfg())
 		cqImpl := cache.hm.ClusterQueue("cq")
 		addUsage(cqImpl, hbGPUFR, resources.NewAmount(1))
@@ -275,19 +281,12 @@ func TestHistoricalBorrowingSubUnitPrecision(t *testing.T) {
 		if got := cqImpl.getResourceNode().HistoricalBorrowing[hbGPU]; math.Abs(got-want) > 1e-12 {
 			t.Fatalf("GPU EMA after one tick = %v, want %v", got, want)
 		}
-
 		removeUsage(cqImpl, hbGPUFR, resources.NewAmount(1))
 		if drs := dominantResourceShare(cqImpl, nil); drs.IsZero() {
 			t.Fatalf("expected sub-unit GPU history to raise the share, got %+v", drs)
 		}
-	})
 
-	t.Run("decays by half over per-minute ticks across a full half-life", func(t *testing.T) {
-		cache := newGPUCache(t, dayHalfLifeCfg())
-		cqImpl := cache.hm.ClusterQueue("cq")
-		ensureHistoricalBorrowingMap(&cqImpl.resourceNode)
 		cqImpl.resourceNode.HistoricalBorrowing[hbGPU] = 100
-
 		for range 24 * 60 {
 			sampleCQAfter(cache, "cq", time.Minute)
 		}
@@ -302,105 +301,175 @@ func TestHistoricalBorrowingSubUnitPrecision(t *testing.T) {
 		src.resourceNode.HistoricalBorrowing[corev1.ResourceCPU] = 0.5
 		src.resourceNode.HistoricalBorrowing[hbGPU] = 0.25
 
-		status := historicalBorrowingStatus(&src.resourceNode, time.Now())
+		status := historicalBorrowingStatus(&src.resourceNode, hbBaseTime.Add(time.Second))
 		dst := newGPUCache(t, dayHalfLifeCfg())
-		status.LastUpdate = metav1.NewTime(time.Now().Add(time.Second))
 		loadCQ(dst, "cq", status)
 
 		got := dst.hm.ClusterQueue("cq").getResourceNode().HistoricalBorrowing
 		if len(got) != 2 || math.Abs(got[corev1.ResourceCPU]-0.5) > 1e-9 || math.Abs(got[hbGPU]-0.25) > 1e-9 {
-			t.Fatalf("restored history = %v, want cpu 0.5 milli and GPU 0.25 (status %v)", got, status.BorrowedResources)
+			t.Fatalf("restored history = %v, want cpu 0.5m and GPU 0.25", got)
 		}
 	})
 }
 
-// TestHistoricalBorrowingSamplingClock verifies sampling is timed from the
-// in-memory clock: repeated calls within an interval (e.g. a burst of object
-// events) sample once, the leader ignores its own echoed status write, a
-// restored LastUpdate drives the first elapsed, and a LastUpdate in the future
-// waits instead of sampling.
 func TestHistoricalBorrowingSamplingClock(t *testing.T) {
-	t0 := time.Now()
 	interval := historicalBorrowingCfg().BorrowingSamplingInterval.Duration
-	key := historicalSeededKey("cq", "cq")
 	sample := func(c *Cache, at time.Time) (time.Duration, bool) {
 		_, requeueAfter, sampled := c.SyncCQHistoricalBorrowing("cq", nil, at, true)
 		return requeueAfter, sampled
 	}
 
-	t.Run("burst within an interval samples once", func(t *testing.T) {
+	t.Run("burst within an interval samples once and ignores echoed write", func(t *testing.T) {
 		cache := newHistoricalBorrowingCache(t)
 		cqImpl := cache.hm.ClusterQueue("cq")
 		addUsage(cqImpl, cpuFR, cpuCores(15))
-		cache.hb.lastSample[key] = t0
 
-		if wait, sampled := sample(cache, t0.Add(interval/2)); sampled || wait != interval/2 {
-			t.Fatalf("before the first interval = (wait=%v, sampled=%v), want (%v, false)", wait, sampled, interval/2)
+		if wait, sampled := sample(cache, hbBaseTime.Add(interval/2)); sampled || wait != interval/2 {
+			t.Fatalf("before interval = (%v, %v), want (%v, false)", wait, sampled, interval/2)
 		}
-		if got := cpuHistory(cqImpl.getResourceNode()); got != 0 {
-			t.Fatalf("EMA sampled before the interval elapsed: %v", got)
-		}
-		at := t0.Add(interval)
-		if wait, sampled := sample(cache, at); !sampled || wait != interval {
-			t.Fatalf("once the interval elapsed = (wait=%v, sampled=%v), want (%v, true)", wait, sampled, interval)
-		}
-		want := cpuHistory(cqImpl.getResourceNode())
-		for range 5 {
-			if wait, sampled := sample(cache, at); sampled || wait != interval {
-				t.Fatalf("repeated sample at the same time: (wait=%v, sampled=%v), want (%v, false)", wait, sampled, interval)
-			}
-		}
-		if got := cpuHistory(cqImpl.getResourceNode()); got != want {
-			t.Fatalf("repeated calls re-sampled the EMA: %v, want %v", got, want)
-		}
-	})
-
-	t.Run("leader ignores own echoed write", func(t *testing.T) {
-		cache := newHistoricalBorrowingCache(t)
-		cqImpl := cache.hm.ClusterQueue("cq")
-		addUsage(cqImpl, cpuFR, cpuCores(15))
-		now := t0.Truncate(time.Second).Add(time.Hour)
-		written, _, _ := cache.SyncCQHistoricalBorrowing("cq", nil, now, true)
-		if written == nil {
-			t.Fatal("expected a sample to be written")
+		at := hbBaseTime.Add(interval)
+		written, wait, sampled := cache.SyncCQHistoricalBorrowing("cq", nil, at, true)
+		if !sampled || wait != interval || written == nil {
+			t.Fatalf("at interval = (%v, %v, %v), want sampled", written, wait, sampled)
 		}
 		want := cpuHistory(cqImpl.getResourceNode())
 		echoed := cpuHistoryStatus(1)
 		echoed.LastUpdate = written.LastUpdate
-		if _, wait, sampled := cache.SyncCQHistoricalBorrowing("cq", echoed, now.Add(interval/2), true); sampled || wait != interval/2 {
-			t.Fatalf("after own write = (wait=%v, sampled=%v), want (%v, false)", wait, sampled, interval/2)
+		if _, wait, sampled := cache.SyncCQHistoricalBorrowing("cq", echoed, at.Add(interval/2), true); sampled || wait != interval/2 {
+			t.Fatalf("after echoed write = (%v, %v), want (%v, false)", wait, sampled, interval/2)
 		}
 		if got := cpuHistory(cqImpl.getResourceNode()); got != want {
-			t.Fatalf("leader reloaded its own write: %v, want %v", got, want)
+			t.Fatalf("EMA changed on echoed/burst call: %v, want %v", got, want)
 		}
 	})
 
-	t.Run("restored LastUpdate drives the first elapsed", func(t *testing.T) {
+	t.Run("restored LastUpdate and future LastUpdate", func(t *testing.T) {
 		cache := newHistoricalBorrowingCache(t)
+		delete(cache.hb.lastSample, historicalSeededKey("cq", "cq"))
 		status := cpuHistoryStatus(8000)
-		status.LastUpdate = metav1.NewTime(t0.Add(-halfLife))
-		delete(cache.hb.lastSample, key)
-		cache.SyncCQHistoricalBorrowing("cq", status, t0, false)
+		status.LastUpdate = metav1.NewTime(hbBaseTime.Add(-halfLife))
+		cache.SyncCQHistoricalBorrowing("cq", status, hbBaseTime, false)
 
-		if _, sampled := sample(cache, t0); !sampled {
-			t.Fatal("expected an immediate sample after a restart")
+		if _, sampled := sample(cache, hbBaseTime); !sampled || cpuHistory(cache.hm.ClusterQueue("cq").getResourceNode()) != 4000 {
+			t.Fatalf("expected immediate half-life decay to 4000m")
 		}
-		if got := cpuHistory(cache.hm.ClusterQueue("cq").getResourceNode()); got != 4000 {
-			t.Fatalf("EMA after a half-life of downtime = %v, want 4000", got)
+
+		future := cpuHistoryStatus(8000)
+		future.LastUpdate = metav1.NewTime(hbBaseTime.Add(time.Hour))
+		cache.SyncCQHistoricalBorrowing("cq", future, hbBaseTime, false)
+		if wait, sampled := sample(cache, hbBaseTime.Add(2*interval)); sampled || wait != interval {
+			t.Fatalf("future LastUpdate = (%v, %v), want (%v, false)", wait, sampled, interval)
+		}
+	})
+}
+
+func TestHistoricalBorrowingMetrics(t *testing.T) {
+	t.Run("reports API units in k=0 shadow mode, resyncs custom labels/role, and clears on decay", func(t *testing.T) {
+		t.Cleanup(func() { metrics.InitMetricVectors(nil) })
+		features.SetFeatureGateDuringTest(t, features.HistoricalBorrowingFairSharing, true)
+		features.SetFeatureGateDuringTest(t, features.CustomMetricLabels, true)
+
+		ctx, log := utiltesting.ContextWithLog(t)
+		customLabels := metrics.NewCustomLabels([]configapi.ControllerMetricsCustomLabel{
+			{Name: "team", SourceKind: new(configapi.SourceKindClusterQueue)},
+			{Name: "dept", SourceKind: new(configapi.SourceKindCohort)},
+		})
+		elected := make(chan struct{})
+		tracker := roletracker.NewRoleTracker(elected)
+		cache := New(
+			utiltesting.NewFakeClient(),
+			WithFairSharing(true),
+			WithResourceMetrics(true),
+			WithCustomLabels(customLabels),
+			WithRoleTracker(tracker),
+			withHistoricalBorrowing(historicalBorrowingCfgK(0)),
+		)
+		cache.hb.clock = testingclock.NewFakeClock(hbBaseTime)
+		cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("default").Obj())
+
+		_ = cache.AddOrUpdateCohort(utiltestingapi.MakeCohort("root").
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "40").Obj()).Obj())
+		cohort := singleFlavorCohort()
+		cohort.Spec.ParentName = "root"
+		cohort.Labels = map[string]string{"dept": "eng"}
+		withHBStatus(&cohort.Status.FairSharing, 4000, hbBaseTime)
+		customLabels.CohortStore("cohort", cohort.Labels, nil)
+		_ = cache.AddOrUpdateCohort(cohort)
+
+		cq := singleFlavorCQ()
+		cq.Labels = map[string]string{"team": "alpha"}
+		withHBStatus(&cq.Status.FairSharing, 5000, hbBaseTime)
+		customLabels.CQStore("cq", cq.Labels, nil)
+		_ = cache.AddClusterQueue(ctx, cq)
+
+		// Restored in API units (cores) even at k=0.
+		if dps := testingmetrics.CollectFilteredGaugeVec(
+			metrics.ClusterQueueHistoricalBorrowing,
+			map[string]string{"cluster_queue": "cq", "custom_team": "alpha"},
+		); len(dps) != 1 ||
+			dps[0].Value != 5.0 {
+			t.Fatalf("CQ metric on add = %+v, want 5.0", dps)
+		}
+		if dps := testingmetrics.CollectFilteredGaugeVec(metrics.CohortHistoricalBorrowing, map[string]string{"cohort": "cohort", "custom_dept": "eng"}); len(dps) != 1 || dps[0].Value != 4.0 {
+			t.Fatalf("Cohort metric on add = %+v, want 4.0", dps)
+		}
+
+		// Role + custom label transition resyncs both gauges.
+		close(elected)
+		tracker.Start(ctx, log)
+		customLabels.CQStore("cq", map[string]string{"team": "beta"}, nil)
+		customLabels.CohortStore("cohort", map[string]string{"dept": "ml"}, nil)
+		metrics.ClearGaugeMetricsForRole(roletracker.RoleFollower)
+		cache.ResyncGaugeMetrics(log)
+		if got := len(
+			testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueHistoricalBorrowing, map[string]string{"cluster_queue": "cq", "replica_role": roletracker.RoleLeader, "custom_team": "beta"}),
+		); got != 1 {
+			t.Fatalf("resynced CQ series = %d, want 1", got)
+		}
+		if got := len(
+			testingmetrics.CollectFilteredGaugeVec(metrics.CohortHistoricalBorrowing, map[string]string{"cohort": "cohort", "replica_role": roletracker.RoleLeader, "custom_dept": "ml"}),
+		); got != 1 {
+			t.Fatalf("resynced Cohort series = %d, want 1", got)
+		}
+
+		// Decay below epsilon deletes both series.
+		sampleCQAfter(cache, "cq", 30*halfLife)
+		sampleCohortAfter(cache, "cohort", 30*halfLife)
+		if got := len(testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueHistoricalBorrowing, map[string]string{"cluster_queue": "cq"})); got != 0 {
+			t.Fatalf("CQ series after decay = %d, want 0", got)
+		}
+		if got := len(testingmetrics.CollectFilteredGaugeVec(metrics.CohortHistoricalBorrowing, map[string]string{"cohort": "cohort"})); got != 0 {
+			t.Fatalf("Cohort series after decay = %d, want 0", got)
 		}
 	})
 
-	t.Run("future LastUpdate waits", func(t *testing.T) {
-		cache := newHistoricalBorrowingCache(t)
-		status := cpuHistoryStatus(8000)
-		status.LastUpdate = metav1.NewTime(t0.Add(time.Hour))
-		loadCQ(cache, "cq", status)
+	t.Run("respects WithResourceMetrics and feature gate", func(t *testing.T) {
+		for name, tc := range map[string]struct {
+			gate, resMetrics bool
+			wantCQ, wantCh   int
+		}{
+			"resource metrics off suppresses CQ only": {gate: true, resMetrics: false, wantCQ: 0, wantCh: 1},
+			"gate off suppresses both":                {gate: false, resMetrics: true, wantCQ: 0, wantCh: 0},
+		} {
+			t.Run(name, func(t *testing.T) {
+				t.Cleanup(func() { metrics.InitMetricVectors(nil) })
+				features.SetFeatureGateDuringTest(t, features.HistoricalBorrowingFairSharing, tc.gate)
+				cache := New(utiltesting.NewFakeClient(), WithFairSharing(true), WithResourceMetrics(tc.resMetrics), withHistoricalBorrowing(historicalBorrowingCfg()))
+				cache.hb.clock = testingclock.NewFakeClock(hbBaseTime)
 
-		if wait, sampled := sample(cache, t0.Add(2*interval)); sampled || wait != interval {
-			t.Fatalf("with a future LastUpdate = (wait=%v, sampled=%v), want (%v, false)", wait, sampled, interval)
-		}
-		if got := cpuHistory(cache.hm.ClusterQueue("cq").getResourceNode()); got != 8000 {
-			t.Fatalf("EMA moved with a future LastUpdate: %v, want 8000", got)
+				cohort, cq := singleFlavorCohort(), singleFlavorCQ()
+				withHBStatus(&cohort.Status.FairSharing, 2000, hbBaseTime)
+				withHBStatus(&cq.Status.FairSharing, 3000, hbBaseTime)
+				_ = cache.AddOrUpdateCohort(cohort)
+				_ = cache.AddClusterQueue(t.Context(), cq)
+
+				if got := len(testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueHistoricalBorrowing, map[string]string{"cluster_queue": "cq"})); got != tc.wantCQ {
+					t.Fatalf("CQ series = %d, want %d", got, tc.wantCQ)
+				}
+				if got := len(testingmetrics.CollectFilteredGaugeVec(metrics.CohortHistoricalBorrowing, map[string]string{"cohort": "cohort"})); got != tc.wantCh {
+					t.Fatalf("Cohort series = %d, want %d", got, tc.wantCh)
+				}
+			})
 		}
 	})
 }

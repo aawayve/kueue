@@ -215,7 +215,7 @@ func (r *CohortReconciler) Update(e event.TypedUpdateEvent[*kueue.Cohort]) bool 
 
 	specOrQuotaUpdated := !equality.Semantic.DeepEqual(e.ObjectOld.Spec, e.ObjectNew.Spec) ||
 		!equality.Semantic.DeepEqual(resourcegroups.EffectiveCohortResourceGroups(e.ObjectOld), resourcegroups.EffectiveCohortResourceGroups(e.ObjectNew))
-	historyUpdated := !equality.Semantic.DeepEqual(historicalBorrowingStatus(e.ObjectOld.Status.FairSharing), historicalBorrowingStatus(e.ObjectNew.Status.FairSharing))
+	historyUpdated := historicalBorrowingStatusUpdated(r.cache, e.ObjectOld.Status.FairSharing, e.ObjectNew.Status.FairSharing)
 
 	if !specOrQuotaUpdated && !clUpdateRequired && !historyUpdated {
 		log.V(2).Info("Skip Cohort update event as Cohort unchanged")

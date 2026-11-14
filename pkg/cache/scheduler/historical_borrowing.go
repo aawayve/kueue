@@ -112,26 +112,26 @@ func historicalBorrowingTerms(node dominantResourceShareNode, borrowing map[core
 // lendable past int64 makes any realistic history negligible.
 func historicalPerThousand(h float64, lendable resources.Amount) float64 {
 	l, ok := lendable.Int64()
-	if h == 0 || !ok {
+	if !(h > 0) || math.IsInf(h, 0) || !ok || l <= 0 {
 		return 0
 	}
-	return h * 1000 / float64(l)
+	return (h / float64(l)) * 1000
 }
 
 // sampleHistoricalBorrowing folds the node's current borrowing into its
-// HistoricalBorrowing EMA, per resource name. It is called once per sampling
-// tick by the historical borrowing controllers; elapsed is the time since the
-// previous sample and drives how much weight the new reading gets (alpha).
-// Resources no longer borrowed decay toward zero and are dropped once they fall
-// below historicalBorrowingEpsilon.
-func sampleHistoricalBorrowing(rn *resourceNode, elapsed, halfLife time.Duration) {
+// HistoricalBorrowing EMA, per resource name. A node without a parent Cohort
+// (canBorrow == false) cannot borrow, so its current borrowing is zero while
+// any pre-existing history decays toward zero. Resources no longer borrowed are
+// dropped once they fall below historicalBorrowingEpsilon.
+func sampleHistoricalBorrowing(rn *resourceNode, canBorrow bool, elapsed, halfLife time.Duration) {
 	alpha := borrowingAlphaRate(elapsed.Seconds(), halfLife.Seconds())
 	if alpha == 0 {
 		return
 	}
-	current := currentBorrowingByResource(*rn)
-	// Iterate the union of currently-borrowed and previously-tracked resources so
-	// each is updated exactly once.
+	var current map[corev1.ResourceName]resources.Amount
+	if canBorrow {
+		current = currentBorrowingByResource(*rn)
+	}
 	resourceNames := sets.New[corev1.ResourceName]()
 	for r := range current {
 		resourceNames.Insert(r)
@@ -152,41 +152,37 @@ func sampleHistoricalBorrowing(rn *resourceNode, elapsed, halfLife time.Duration
 
 // seedHistoricalBorrowingNode initializes a node's HistoricalBorrowing once,
 // when the controller first sees the ClusterQueue or Cohort (including after a
-// restart). It does not blend like sampling does:
-//
-//   - If a persisted status exists, restore it as-is. Because both the status
-//     and the EMA are keyed per resource name, this is an identity round-trip
-//     (no fan-out across flavors). The decay for the time the controller was
-//     down is applied by the next sample via elapsed since status.LastUpdate.
-//   - Otherwise (a fresh object with no saved state), start the EMA at zero and
-//     let it warm up from sampling. Seeding to current borrowing instead would
-//     deny a brand-new or returning team its catch-up credit: with the additive
-//     fold its EMA would already equal its current borrowing, so it would be
-//     scored as a heavy past borrower from the first tick.
+// restart). Saved status is restored as-is (decay for downtime runs on the next
+// sample via status.LastUpdate); fresh objects start at zero so new or
+// returning teams keep their catch-up credit.
 func seedHistoricalBorrowingNode(rn *resourceNode, status *kueue.HistoricalBorrowingStatus) {
 	if status == nil {
 		return
 	}
 	for r, q := range status.BorrowedResources {
-		if v := quantityToHistoricalBorrowing(r, q); v > 0 {
+		if v := quantityToHistoricalBorrowing(r, q); v > 0 && !math.IsInf(v, 0) {
 			rn.HistoricalBorrowing[r] = v
 		}
 	}
 }
 
+func historicalBorrowingAPIUnits(r corev1.ResourceName, v float64) float64 {
+	if r == corev1.ResourceCPU {
+		return v / 1000
+	}
+	return v
+}
+
 // historicalBorrowingToResourceList converts the per-resource historical
-// borrowing EMA into a ResourceList for persistence. Values keep
-// historicalBorrowingScale decimal places, rounded down, so persist/restore
-// round-trips sub-unit history without amplification.
+// borrowing EMA into a ResourceList for persistence, rounded down to
+// historicalBorrowingScale decimal places so round-trips do not amplify values.
 func historicalBorrowingToResourceList(hb map[corev1.ResourceName]float64) corev1.ResourceList {
 	if len(hb) == 0 {
 		return nil
 	}
 	result := make(corev1.ResourceList, len(hb))
 	for r, v := range hb {
-		if r == corev1.ResourceCPU {
-			v /= 1000
-		}
+		v = historicalBorrowingAPIUnits(r, v)
 		d, ok := new(inf.Dec).SetString(strconv.FormatFloat(v, 'f', -1, 64))
 		if !ok {
 			continue
@@ -197,9 +193,8 @@ func historicalBorrowingToResourceList(hb map[corev1.ResourceName]float64) corev
 	return result
 }
 
-// quantityToHistoricalBorrowing converts a persisted quantity back to the EMA's
-// accounting units (milliCPU for cpu, whole units otherwise, matching
-// resources.AmountFromQuantity).
+// quantityToHistoricalBorrowing converts a persisted quantity back to internal
+// accounting units (milliCPU for cpu, whole units otherwise).
 func quantityToHistoricalBorrowing(r corev1.ResourceName, q resource.Quantity) float64 {
 	v := q.AsApproximateFloat64()
 	if r == corev1.ResourceCPU {
@@ -208,9 +203,6 @@ func quantityToHistoricalBorrowing(r corev1.ResourceName, q resource.Quantity) f
 	return v
 }
 
-// amountFloat64 returns a as a float64 in its internal accounting units, for the
-// EMA blend. Historical borrowing amounts stay far below the int64 range, so the
-// out-of-range fallback (0) is never hit in practice.
 func amountFloat64(a resources.Amount) float64 {
 	v, _ := a.Int64()
 	return float64(v)

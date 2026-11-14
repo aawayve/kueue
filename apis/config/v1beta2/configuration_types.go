@@ -851,10 +851,11 @@ type FairSharing struct {
 	// - Borrowing: the DRS score reflects only instantaneous borrowing, i.e. the
 	//   amount a ClusterQueue or Cohort currently uses above its nominal quota.
 	//   This is the default.
-	// - HistoricalBorrowing: the DRS score reflects a half-life decayed average of
-	//   past borrowing, so a ClusterQueue that borrowed recently keeps paying a
-	//   share penalty for a while after it stops. LessThanInitialShare must also
-	//   pass on current borrowing alone, so history never breaks a tie.
+	// - HistoricalBorrowing: the DRS score adds a weighted, half-life decayed
+	//   average of past borrowing to instantaneous borrowing, so a ClusterQueue
+	//   or Cohort that borrowed recently keeps paying a share penalty for a while
+	//   after it stops. LessThanInitialShare must also pass on current borrowing
+	//   alone, so history never breaks a tie.
 	//   Requires the HistoricalBorrowingFairSharing feature gate to be enabled
 	//   and historicalBorrowing to be set.
 	// +optional
@@ -868,10 +869,13 @@ type FairSharing struct {
 }
 
 // DRSStrategy selects the data source for the dominant resource share score.
+// +enum
 type DRSStrategy string
 
 const (
-	DRSStrategyBorrowing           DRSStrategy = "Borrowing"
+	// DRSStrategyBorrowing computes DRS from instantaneous borrowing only.
+	DRSStrategyBorrowing DRSStrategy = "Borrowing"
+	// DRSStrategyHistoricalBorrowing folds half-life decayed historical borrowing into DRS.
 	DRSStrategyHistoricalBorrowing DRSStrategy = "HistoricalBorrowing"
 )
 
@@ -880,7 +884,8 @@ type HistoricalBorrowingConfig struct {
 	// contributes half as much to the decayed borrowing average. Larger values
 	// make the share penalty fade more slowly after borrowing stops.
 	// Saved history is reused when the strategy is enabled again; clear
-	// status.fairSharing.historicalBorrowingStatus to start fresh.
+	// status.fairSharing.historicalBorrowingStatus while the strategy is disabled
+	// (or restart the controller after clearing) to start fresh.
 	// Must be greater than zero. Required when strategy is HistoricalBorrowing.
 	BorrowingHalfLifeTime metav1.Duration `json:"borrowingHalfLifeTime"`
 
@@ -890,7 +895,8 @@ type HistoricalBorrowingConfig struct {
 	// borrowing, so short intervals increase API server load. Each status write
 	// also retries the inadmissible workloads in its cohort tree.
 	// Defaults to 5min. Must be at least 1s.
-	BorrowingSamplingInterval metav1.Duration `json:"borrowingSamplingInterval"`
+	// +optional
+	BorrowingSamplingInterval metav1.Duration `json:"borrowingSamplingInterval,omitempty"`
 
 	// borrowingHistoryWeight (k) controls how strongly past borrowing influences
 	// the dominant resource share (DRS) relative to current borrowing:
@@ -899,7 +905,9 @@ type HistoricalBorrowingConfig struct {
 	// equal-weight ClusterQueue whose decayed borrowing is `H`, the idle queue
 	// can borrow `k * H` more before their DRS scores equalize.
 	// Sample values:
-	// - `0`: disables the historical penalty (equivalent to the `Borrowing` strategy).
+	// - `0`: disables the historical penalty so DRS scoring matches the
+	//   `Borrowing` strategy, while history is still sampled, persisted, and
+	//   reported in metrics (shadow mode).
 	// - `0.5`: gentle catch-up; each unit of decayed borrowing counts as half a
 	//   unit of current borrowing.
 	// - `1` (default): 1-for-1 catch-up; each unit of decayed borrowing counts the

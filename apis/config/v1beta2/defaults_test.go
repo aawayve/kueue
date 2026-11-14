@@ -22,7 +22,6 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	componentconfigv1alpha1 "k8s.io/component-base/config/v1alpha1"
@@ -696,67 +695,6 @@ func TestSetDefaults_Configuration(t *testing.T) {
 				},
 				VisibilityServer: defaultVisibilityServer,
 				WaitForPodsReady: defaultWaitForPodsReady,
-			},
-		},
-		"defaulting fairSharing.historicalBorrowing": {
-			original: &Configuration{
-				InternalCertManagement: &InternalCertManagement{
-					Enable: new(false),
-				},
-				FairSharing: &FairSharing{
-					HistoricalBorrowing: &HistoricalBorrowingConfig{},
-				},
-			},
-			want: &Configuration{
-				Namespace:         new(DefaultNamespace),
-				ControllerManager: defaultCtrlManagerConfigurationSpec,
-				InternalCertManagement: &InternalCertManagement{
-					Enable: new(false),
-				},
-				ClientConnection: defaultClientConnection,
-				FairSharing: &FairSharing{
-					HistoricalBorrowing: &HistoricalBorrowingConfig{
-						BorrowingSamplingInterval: metav1.Duration{Duration: 5 * time.Minute},
-						BorrowingHistoryWeight:    new(resource.MustParse("1")),
-					},
-				},
-				Integrations:                 defaultIntegrations,
-				MultiKueue:                   defaultMultiKueue,
-				ManagedJobsNamespaceSelector: defaultManagedJobsNamespaceSelector,
-				VisibilityServer:             defaultVisibilityServer,
-				WaitForPodsReady:             defaultWaitForPodsReady,
-			},
-		},
-		"respecting provided fairSharing.historicalBorrowing": {
-			original: &Configuration{
-				InternalCertManagement: &InternalCertManagement{
-					Enable: new(false),
-				},
-				FairSharing: &FairSharing{
-					HistoricalBorrowing: &HistoricalBorrowingConfig{
-						BorrowingSamplingInterval: metav1.Duration{Duration: time.Minute},
-						BorrowingHistoryWeight:    new(resource.MustParse("2")),
-					},
-				},
-			},
-			want: &Configuration{
-				Namespace:         new(DefaultNamespace),
-				ControllerManager: defaultCtrlManagerConfigurationSpec,
-				InternalCertManagement: &InternalCertManagement{
-					Enable: new(false),
-				},
-				ClientConnection: defaultClientConnection,
-				FairSharing: &FairSharing{
-					HistoricalBorrowing: &HistoricalBorrowingConfig{
-						BorrowingSamplingInterval: metav1.Duration{Duration: time.Minute},
-						BorrowingHistoryWeight:    new(resource.MustParse("2")),
-					},
-				},
-				Integrations:                 defaultIntegrations,
-				MultiKueue:                   defaultMultiKueue,
-				ManagedJobsNamespaceSelector: defaultManagedJobsNamespaceSelector,
-				VisibilityServer:             defaultVisibilityServer,
-				WaitForPodsReady:             defaultWaitForPodsReady,
 			},
 		},
 		"resources.transformations strategy": {

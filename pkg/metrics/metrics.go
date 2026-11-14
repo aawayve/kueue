@@ -391,6 +391,7 @@ func InitMetricVectors(cl *CustomLabels) {
 	cohortMetricLabels := cl.LabelNames(configapi.SourceKindCohort)
 	clusterQueueMetricsLabels := cl.LabelNames(configapi.SourceKindClusterQueue)
 	localQueueMetricsLabels := cl.LabelNames(configapi.SourceKindLocalQueue)
+	initHistoricalBorrowingMetricVectors(clusterQueueMetricsLabels, cohortMetricLabels)
 
 	AdmissionAttemptsTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
@@ -1683,6 +1684,7 @@ func ClearClusterQueueResourceReservations(cqName, flavor, resource string) {
 }
 
 func Register() {
+	registerHistoricalBorrowingMetrics()
 	metrics.Registry.MustRegister(
 		buildInfo,
 		AdmissionAttemptsTotal,

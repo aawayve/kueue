@@ -949,10 +949,11 @@ Possible values are:</p>
 <li>Borrowing: the DRS score reflects only instantaneous borrowing, i.e. the
 amount a ClusterQueue or Cohort currently uses above its nominal quota.
 This is the default.</li>
-<li>HistoricalBorrowing: the DRS score reflects a half-life decayed average of
-past borrowing, so a ClusterQueue that borrowed recently keeps paying a
-share penalty for a while after it stops. LessThanInitialShare must also
-pass on current borrowing alone, so history never breaks a tie.
+<li>HistoricalBorrowing: the DRS score adds a weighted, half-life decayed
+average of past borrowing to instantaneous borrowing, so a ClusterQueue
+or Cohort that borrowed recently keeps paying a share penalty for a while
+after it stops. LessThanInitialShare must also pass on current borrowing
+alone, so history never breaks a tie.
 Requires the HistoricalBorrowingFairSharing feature gate to be enabled
 and historicalBorrowing to be set.</li>
 </ul>
@@ -992,11 +993,12 @@ must be unset otherwise.</p>
 contributes half as much to the decayed borrowing average. Larger values
 make the share penalty fade more slowly after borrowing stops.
 Saved history is reused when the strategy is enabled again; clear
-status.fairSharing.historicalBorrowingStatus to start fresh.
+status.fairSharing.historicalBorrowingStatus while the strategy is disabled
+(or restart the controller after clearing) to start fresh.
 Must be greater than zero. Required when strategy is HistoricalBorrowing.</p>
 </td>
 </tr>
-<tr><td><code>borrowingSamplingInterval</code> <B>[Required]</B><br/>
+<tr><td><code>borrowingSamplingInterval</code><br/>
 <a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#duration-v1-meta"><code>k8s.io/apimachinery/pkg/apis/meta/v1.Duration</code></a>
 </td>
 <td>
@@ -1020,7 +1022,9 @@ equal-weight ClusterQueue whose decayed borrowing is <code>H</code>, the idle qu
 can borrow <code>k * H</code> more before their DRS scores equalize.
 Sample values:</p>
 <ul>
-<li><code>0</code>: disables the historical penalty (equivalent to the <code>Borrowing</code> strategy).</li>
+<li><code>0</code>: disables the historical penalty so DRS scoring matches the
+<code>Borrowing</code> strategy, while history is still sampled, persisted, and
+reported in metrics (shadow mode).</li>
 <li><code>0.5</code>: gentle catch-up; each unit of decayed borrowing counts as half a
 unit of current borrowing.</li>
 <li><code>1</code> (default): 1-for-1 catch-up; each unit of decayed borrowing counts the

@@ -32,39 +32,36 @@ import (
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
+	clientutil "sigs.k8s.io/kueue/pkg/util/client"
+	"sigs.k8s.io/kueue/pkg/util/roletracker"
 )
 
 // historicalBorrowingReconciler samples and persists historical borrowing for a
-// ClusterQueue or Cohort. The two object kinds share the identical reconcile
-// algorithm; only the typed accessors and cache calls differ, supplied via the
-// adapter fields below.
+// ClusterQueue or Cohort.
 type historicalBorrowingReconciler[T client.Object] struct {
-	name    string
-	client  client.Client
-	cache   *schdcache.Cache
-	clock   clock.Clock
-	elected <-chan struct{}
+	name        string
+	logName     string
+	client      client.Client
+	cache       *schdcache.Cache
+	clock       clock.Clock
+	elected     <-chan struct{}
+	roleTracker *roletracker.RoleTracker
 
 	newObj      func() T
 	fairSharing func(T) **kueue.FairSharingStatus
 	sync        func(c *schdcache.Cache, name string, status *kueue.HistoricalBorrowingStatus, now time.Time, leader bool) (*kueue.HistoricalBorrowingStatus, time.Duration, bool)
 }
 
-// Reconcile runs one sampling tick for a ClusterQueue or Cohort on every
-// replica:
-//  1. Load the object's saved status into memory if it is newer than memory,
-//     so non-leaders follow the leader and a new leader resumes from the last
-//     write.
-//  2. Only the elected leader continues. If less than one sampling interval has
-//     passed since the last in-memory sample, requeue for the remaining time.
-//  3. Otherwise take a new EMA sample and patch it into the object's status,
-//     then requeue for the next interval.
-//
-// The in-memory EMA is authoritative on the leader: if the status write fails,
-// the persisted status lags by one interval and the next tick writes the
-// current value.
-//
-// It is a no-op while historical borrowing is disabled.
+var (
+	_ reconcile.Reconciler = (*historicalBorrowingReconciler[*kueue.ClusterQueue])(nil)
+	_ reconcile.Reconciler = (*historicalBorrowingReconciler[*kueue.Cohort])(nil)
+)
+
+// +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=clusterqueues,verbs=get;list;watch
+// +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=clusterqueues/status,verbs=get;patch
+// +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=cohorts,verbs=get;list;watch
+// +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=cohorts/status,verbs=get;patch
+
 func (r *historicalBorrowingReconciler[T]) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
 	if !r.cache.HistoricalBorrowingActive() {
 		return reconcile.Result{}, nil
@@ -74,25 +71,20 @@ func (r *historicalBorrowingReconciler[T]) Reconcile(ctx context.Context, req re
 		return reconcile.Result{}, client.IgnoreNotFound(err)
 	}
 
-	// LastUpdate is persisted with second precision; sampling on the same clock
-	// keeps the persisted time equal to the in-memory one.
 	now := r.clock.Now().Truncate(time.Second)
 	newStatus, requeueAfter, sampled := r.sync(r.cache, obj.GetName(), r.historicalStatus(obj), now, r.leader())
-	// If no sample was taken (node not yet cached, non-leader replica, or
-	// sampling interval not yet elapsed), or nothing was sampled and nothing is
-	// persisted, requeue without writing.
 	if !sampled || (newStatus == nil && r.historicalStatus(obj) == nil) {
 		return reconcile.Result{RequeueAfter: requeueAfter}, nil
 	}
-	orig := obj.DeepCopyObject().(T)
-	fs := r.fairSharing(obj)
-	if *fs == nil {
-		*fs = &kueue.FairSharingStatus{}
-	}
-	// newStatus may be nil when the EMA has fully decayed; writing it clears the
-	// persisted status so the stale value is not resurrected on restart.
-	(*fs).HistoricalBorrowingStatus = newStatus
-	if err := r.client.Status().Patch(ctx, obj, client.MergeFrom(orig)); err != nil {
+	err := clientutil.PatchStatus(ctx, r.client, obj, func() (bool, error) {
+		fs := r.fairSharing(obj)
+		if *fs == nil {
+			*fs = &kueue.FairSharingStatus{}
+		}
+		(*fs).HistoricalBorrowingStatus = newStatus
+		return true, nil
+	}, clientutil.WithLoose())
+	if err != nil {
 		return reconcile.Result{}, client.IgnoreNotFound(err)
 	}
 	return reconcile.Result{RequeueAfter: requeueAfter}, nil
@@ -105,12 +97,17 @@ func historicalBorrowingStatus(fs *kueue.FairSharingStatus) *kueue.HistoricalBor
 	return fs.HistoricalBorrowingStatus
 }
 
+func historicalBorrowingStatusUpdated(cache *schdcache.Cache, oldFS, newFS *kueue.FairSharingStatus) bool {
+	if cache == nil || !cache.HistoricalBorrowingActive() {
+		return false
+	}
+	return !equality.Semantic.DeepEqual(historicalBorrowingStatus(oldFS), historicalBorrowingStatus(newFS))
+}
+
 func (r *historicalBorrowingReconciler[T]) historicalStatus(obj T) *kueue.HistoricalBorrowingStatus {
 	return historicalBorrowingStatus(*r.fairSharing(obj))
 }
 
-// leader reports whether this replica is the elected leader. The channel is
-// closed on election, or immediately when leader election is disabled.
 func (r *historicalBorrowingReconciler[T]) leader() bool {
 	select {
 	case <-r.elected:
@@ -120,18 +117,23 @@ func (r *historicalBorrowingReconciler[T]) leader() bool {
 	}
 }
 
-// historicalStatusChanged filters update events: spec updates do not affect
-// history, and only status changes written by the leader need to be loaded by
-// the other replicas.
 func (r *historicalBorrowingReconciler[T]) historicalStatusChanged(e event.UpdateEvent) bool {
-	return !equality.Semantic.DeepEqual(r.historicalStatus(e.ObjectOld.(T)), r.historicalStatus(e.ObjectNew.(T)))
+	oldObj, oldOK := e.ObjectOld.(T)
+	newObj, newOK := e.ObjectNew.(T)
+	if !oldOK || !newOK || e.ObjectOld == nil || e.ObjectNew == nil {
+		return false
+	}
+	return !equality.Semantic.DeepEqual(r.historicalStatus(oldObj), r.historicalStatus(newObj))
 }
 
 func (r *historicalBorrowingReconciler[T]) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		Named(r.name).
 		For(r.newObj(), builder.WithPredicates(predicate.Funcs{UpdateFunc: r.historicalStatusChanged})).
-		WithOptions(controller.Options{NeedLeaderElection: new(false)}).
+		WithOptions(controller.Options{
+			NeedLeaderElection: new(false),
+			LogConstructor:     roletracker.NewLogConstructor(r.roleTracker, r.logName),
+		}).
 		Complete(r)
 }
 
@@ -139,13 +141,16 @@ func newHistoricalBorrowingCQReconciler(
 	c client.Client,
 	cache *schdcache.Cache,
 	elected <-chan struct{},
+	rt *roletracker.RoleTracker,
 ) *historicalBorrowingReconciler[*kueue.ClusterQueue] {
 	return &historicalBorrowingReconciler[*kueue.ClusterQueue]{
 		name:        "historical_borrowing_clusterqueue_controller",
+		logName:     "historical-borrowing-clusterqueue-reconciler",
 		client:      c,
 		cache:       cache,
-		clock:       clock.RealClock{},
+		clock:       realClock,
 		elected:     elected,
+		roleTracker: rt,
 		newObj:      func() *kueue.ClusterQueue { return &kueue.ClusterQueue{} },
 		fairSharing: func(cq *kueue.ClusterQueue) **kueue.FairSharingStatus { return &cq.Status.FairSharing },
 		sync: func(cc *schdcache.Cache, name string, status *kueue.HistoricalBorrowingStatus, now time.Time, leader bool) (*kueue.HistoricalBorrowingStatus, time.Duration, bool) {
@@ -154,13 +159,20 @@ func newHistoricalBorrowingCQReconciler(
 	}
 }
 
-func newHistoricalBorrowingCohortReconciler(c client.Client, cache *schdcache.Cache, elected <-chan struct{}) *historicalBorrowingReconciler[*kueue.Cohort] {
+func newHistoricalBorrowingCohortReconciler(
+	c client.Client,
+	cache *schdcache.Cache,
+	elected <-chan struct{},
+	rt *roletracker.RoleTracker,
+) *historicalBorrowingReconciler[*kueue.Cohort] {
 	return &historicalBorrowingReconciler[*kueue.Cohort]{
 		name:        "historical_borrowing_cohort_controller",
+		logName:     "historical-borrowing-cohort-reconciler",
 		client:      c,
 		cache:       cache,
-		clock:       clock.RealClock{},
+		clock:       realClock,
 		elected:     elected,
+		roleTracker: rt,
 		newObj:      func() *kueue.Cohort { return &kueue.Cohort{} },
 		fairSharing: func(cohort *kueue.Cohort) **kueue.FairSharingStatus { return &cohort.Status.FairSharing },
 		sync: func(cc *schdcache.Cache, name string, status *kueue.HistoricalBorrowingStatus, now time.Time, leader bool) (*kueue.HistoricalBorrowingStatus, time.Duration, bool) {
@@ -169,14 +181,14 @@ func newHistoricalBorrowingCohortReconciler(c client.Client, cache *schdcache.Ca
 	}
 }
 
-func setupHistoricalBorrowingControllers(mgr ctrl.Manager, cc *schdcache.Cache) (string, error) {
+func setupHistoricalBorrowingControllers(mgr ctrl.Manager, cc *schdcache.Cache, rt *roletracker.RoleTracker) (string, error) {
 	if !cc.HistoricalBorrowingActive() {
 		return "", nil
 	}
-	if err := newHistoricalBorrowingCQReconciler(mgr.GetClient(), cc, mgr.Elected()).SetupWithManager(mgr); err != nil {
+	if err := newHistoricalBorrowingCQReconciler(mgr.GetClient(), cc, mgr.Elected(), rt).SetupWithManager(mgr); err != nil {
 		return "HistoricalBorrowingClusterQueue", err
 	}
-	if err := newHistoricalBorrowingCohortReconciler(mgr.GetClient(), cc, mgr.Elected()).SetupWithManager(mgr); err != nil {
+	if err := newHistoricalBorrowingCohortReconciler(mgr.GetClient(), cc, mgr.Elected(), rt).SetupWithManager(mgr); err != nil {
 		return "HistoricalBorrowingCohort", err
 	}
 	return "", nil
