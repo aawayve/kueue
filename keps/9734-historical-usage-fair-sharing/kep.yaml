@@ -1,7 +1,7 @@
 title: Historical Borrowing Fair Sharing
 kep-number: 9734
 authors:
-  - "@mukund"
+  - "@mukund-wayve"
 status: implementable
 creation-date: 2026-03-05
 reviewers:
@@ -15,6 +15,7 @@ approvers:
 see-also:
   - "/keps/79-hierarchical-cohorts"
   - "/keps/1714-fair-sharing"
+  - "/keps/4136-admission-fair-sharing"
 
 # The target maturity stage in the current dev cycle for this KEP.
 stage: alpha
@@ -35,3 +36,8 @@ feature-gates:
     components:
       - kueue-controller-manager
 disable-supported: true
+
+# The following PRR answers are required at beta release
+metrics:
+  - kueue_cluster_queue_historical_borrowing
+  - kueue_cohort_historical_borrowing
