@@ -138,7 +138,7 @@ var _ = ginkgo.Describe("Historical Borrowing visualization", ginkgo.Label("feat
 
 		// hb-a borrows from the start; hb-b joins only after the warm-up, by which
 		// point hb-a has built up historical borrowing.
-		for i := 0; i < slotsPerQueue; i++ {
+		for range slotsPerQueue {
 			wg.Add(1)
 			go runWorker(&wg, cqAName, ns.Name, start, deadline)
 			wg.Add(1)
@@ -219,7 +219,7 @@ var _ = ginkgo.Describe("Historical Borrowing visualization", ginkgo.Label("feat
 
 		// hb-a borrows alone for all of phase 1; hb-b only starts demanding in
 		// phase 2.
-		for i := 0; i < slotsPerQueue; i++ {
+		for range slotsPerQueue {
 			wg.Add(1)
 			go runWorker(&wg, fairA, ns.Name, start, deadline)
 			wg.Add(1)
@@ -311,7 +311,7 @@ var _ = ginkgo.Describe("Historical Borrowing visualization", ginkgo.Label("feat
 
 		// team-a borrows only in phase 1 (then stops); team-b borrows only in
 		// phase 2 (then stops); both borrow in phase 3.
-		for i := 0; i < slotsPerQueue; i++ {
+		for range slotsPerQueue {
 			wg.Add(1)
 			go runWorker(&wg, recA, ns.Name, start, p1End) // phase 1
 			wg.Add(1)
@@ -426,7 +426,7 @@ var _ = ginkgo.Describe("Historical Borrowing visualization", ginkgo.Label("feat
 		wg.Add(1)
 		go pollCohortStatus(&wg, start, deadline, &samples, &mu, deptACohort, deptBCohort, cqA1Name, cqA2Name, cqB1Name, "")
 
-		for i := 0; i < slotsPerQueue; i++ {
+		for range slotsPerQueue {
 			wg.Add(1)
 			go runWorker(&wg, cqA1Name, ns.Name, start, phase1End) // phase 1: hbc-a1 bursts alone
 			wg.Add(1)
@@ -543,7 +543,7 @@ var _ = ginkgo.Describe("Historical Borrowing visualization", ginkgo.Label("feat
 		go pollCohortStatus(&wg, start, deadline, &samples, &mu, deptACohort, deptBCohort, cqA1Name, cqA2Name, cqB1Name, cqB2Name)
 
 		perQueueSlots := slotsPerQueue / 2
-		for i := 0; i < perQueueSlots; i++ {
+		for range perQueueSlots {
 			// Phase 1: dept-a (a1 + a2)
 			wg.Add(1)
 			go runWorker(&wg, cqA1Name, ns.Name, start, p1End)
@@ -668,7 +668,7 @@ var _ = ginkgo.Describe("Historical Borrowing visualization", ginkgo.Label("feat
 		go pollCohortStatus(&wg, start, deadline, &samples, &mu, deptACohort, deptBCohort, cqA1Name, cqA2Name, cqB1Name, "")
 
 		perDeptASlots := slotsPerQueue / 2
-		for i := 0; i < perDeptASlots; i++ {
+		for range perDeptASlots {
 			// hbch-a1 runs across both phases (6 workers in phase 1 + 6 extra in phase 1 = 12 in phase 1, 6 in phase 2)
 			wg.Add(1)
 			go runWorker(&wg, cqA1Name, ns.Name, start, deadline)
@@ -678,7 +678,7 @@ var _ = ginkgo.Describe("Historical Borrowing visualization", ginkgo.Label("feat
 			wg.Add(1)
 			go runWorker(&wg, cqA2Name, ns.Name, phase1End, deadline)
 		}
-		for i := 0; i < slotsPerQueue; i++ {
+		for range slotsPerQueue {
 			// hbch-b1 joins in phase 2 (12 workers)
 			wg.Add(1)
 			go runWorker(&wg, cqB1Name, ns.Name, phase1End, deadline)
@@ -794,20 +794,20 @@ var _ = ginkgo.Describe("Historical Borrowing visualization", ginkgo.Label("feat
 		go pollCohortStatus(&wg, start, deadline, &samples, &mu, deptACohort, deptBCohort, cqA1Name, cqA2Name, cqB1Name, "")
 
 		// Phase 1: exactly 6 workers on hbci-a1 (6 * 200m = 1200m <= dept-a subtree quota).
-		for i := 0; i < 6; i++ {
+		for range 6 {
 			wg.Add(1)
 			go runWorker(&wg, cqA1Name, ns.Name, start, deadline)
 		}
 		// Phase 2: additional demand on hbci-a1, hbci-a2, and hbci-b1 to saturate root.
-		for i := 0; i < 4; i++ {
+		for range 4 {
 			wg.Add(1)
 			go runWorker(&wg, cqA1Name, ns.Name, phase1End, deadline)
 		}
-		for i := 0; i < 10; i++ {
+		for range 10 {
 			wg.Add(1)
 			go runWorker(&wg, cqA2Name, ns.Name, phase1End, deadline)
 		}
-		for i := 0; i < slotsPerQueue; i++ {
+		for range slotsPerQueue {
 			wg.Add(1)
 			go runWorker(&wg, cqB1Name, ns.Name, phase1End, deadline)
 		}
@@ -934,7 +934,7 @@ var _ = ginkgo.Describe("Historical Borrowing visualization", ginkgo.Label("feat
 		wg.Add(1)
 		go pollCohortStatus(&wg, start, deadline, &samples, &mu, deptACohort, deptBCohort, cqA1Name, "", cqB1Name, "")
 
-		for i := 0; i < slotsPerQueue; i++ {
+		for range slotsPerQueue {
 			wg.Add(1)
 			go runWorker(&wg, cqB1Name, ns.Name, start, deadline)
 			wg.Add(1)
