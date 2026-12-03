@@ -1,0 +1,31 @@
+apiVersion: config.kueue.x-k8s.io/v1beta2
+kind: Configuration
+metrics:
+  enableClusterQueueResources: true
+leaderElection:
+  leaderElect: true
+controller:
+  groupKindConcurrency:
+    Job.batch: 5
+    Pod: 5
+    Workload.kueue.x-k8s.io: 5
+    LocalQueue.kueue.x-k8s.io: 1
+    ClusterQueue.kueue.x-k8s.io: 1
+    ResourceFlavor.kueue.x-k8s.io: 1
+fairSharing:
+  preemptionStrategies: ["LessThanOrEqualToFinalShare", "LessThanInitialShare"]
+  strategy: HistoricalBorrowing
+  historicalBorrowing:
+    borrowingHalfLifeTime: 10s
+    borrowingSamplingInterval: 1s
+    borrowingHistoryWeight: 4.0
+# Specs run in parallel and 1s sampling patches every ClusterQueue and Cohort
+# status each second; lower limits throttle admission and skew the charts.
+clientConnection:
+  qps: 500
+  burst: 1000
+integrations:
+  frameworks:
+  - "batch/job"
+featureGates:
+  HistoricalBorrowingFairSharing: true

@@ -17,11 +17,15 @@ limitations under the License.
 package fairsharing
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -773,4 +777,131 @@ var _ = ginkgo.Describe("Scheduler Historical Borrowing Fair Sharing", ginkgo.La
 		integration.FinishEvictionOfWorkloadsInCQ(ctx, k8sClient, cqA, 1)
 		expectReserving("cq-b", 1)
 	})
+
+	ginkgo.It("gives contested capacity to the staler borrower only when borrowingHistoryWeight > 0", func() {
+		// a borrows the whole cohort, then b does; then both queue equal demand
+		// behind a lender that frees one cpu at a time. Plain DRS ordering (k=0)
+		// only sees current borrowing and alternates a and b; with k=8, b's
+		// fresher history hands the contested cpu to a. Borrowing for two
+		// half-lives (4.5 of 6 cpu) separates a and b by ~4x so a still leads
+		// even when 1s sampling ticks fire during setup and the contest.
+		targetHistory := resource.MustParse("4500m")
+		contest := func(k string) (aWins int32, hist [2]float64) {
+			ginkgo.GinkgoHelper()
+			startHB(hbFairSharing(time.Second, 4*time.Second, k))
+			if defaultFlavor == nil {
+				createFlavor()
+			}
+			cohort := kueue.CohortReference("all-k" + k)
+			a := createQueue(cpuQueue("a-k"+k, cohort, "0").Obj())
+			b := createQueue(cpuQueue("b-k"+k, cohort, "0").Obj())
+			lender := createQueue(cpuQueue("lender-k"+k, cohort, "6").Obj())
+
+			for _, cq := range []*kueue.ClusterQueue{a, b} {
+				ginkgo.By(fmt.Sprintf("k=%s: %s borrows all 6 cpu until it remembers 4.5 cpu, then stops", k, cq.Name))
+				createWorkloads(cq.Name, 6, "1")
+				expectReserving(cq.Name, 6)
+				eventuallyBorrowedCPU(cq, func(g gomega.Gomega, borrowed resource.Quantity) {
+					g.Expect(borrowed.Cmp(targetHistory)).To(gomega.BeNumerically(">=", 0))
+				})
+				integration.FinishRunningWorkloadsInCQ(ctx, k8sClient, cq, 6)
+				expectReserving(cq.Name, 0)
+			}
+
+			ginkgo.By(fmt.Sprintf("k=%s: a and b queue 6 workloads each while the lender holds all capacity", k))
+			createWorkloads(lender.Name, 6, "1")
+			expectReserving(lender.Name, 6)
+			createWorkloads(a.Name, 6, "1")
+			createWorkloads(b.Name, 6, "1")
+			expectPending(a.Name, 6)
+			expectPending(b.Name, 6)
+			histA, histB := borrowedCPU(gomega.Default, a), borrowedCPU(gomega.Default, b)
+			hist = [2]float64{histA.AsApproximateFloat64(), histB.AsApproximateFloat64()}
+
+			// ClusterQueue status is updated in 1s batches, so count running
+			// workloads directly to keep the contest shorter than a sample.
+			running := func(g gomega.Gomega) map[kueue.ClusterQueueReference]int32 {
+				var list kueue.WorkloadList
+				g.Expect(k8sClient.List(ctx, &list, client.InNamespace(ns.Name))).To(gomega.Succeed())
+				counts := map[kueue.ClusterQueueReference]int32{}
+				for _, wl := range list.Items {
+					if wl.Status.Admission != nil && !apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadFinished) {
+						counts[wl.Status.Admission.ClusterQueue]++
+					}
+				}
+				return counts
+			}
+			ginkgo.By(fmt.Sprintf("k=%s: the lender frees 6 cpu one at a time", k))
+			for i := range int32(6) {
+				integration.FinishRunningWorkloadsInCQ(ctx, k8sClient, lender, 1)
+				gomega.Eventually(func(g gomega.Gomega) {
+					counts := running(g)
+					aWins = counts[kueue.ClusterQueueReference(a.Name)]
+					g.Expect(aWins + counts[kueue.ClusterQueueReference(b.Name)]).To(gomega.Equal(i + 1))
+				}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
+			}
+			return aWins, hist
+		}
+
+		aDRS, histDRS := contest("0")
+		fwk.StopManager(ctx)
+		aHB, histHB := contest("8")
+		ginkgo.GinkgoLogr.Info("contested cpu won by a (of 6)", "plainDRS", aDRS, "historicalBorrowing", aHB,
+			"historyAtContestDRS", histDRS, "historyAtContestHB", histHB)
+		gomega.Expect(writeContestChart(aDRS, aHB, histDRS, histHB)).To(gomega.Succeed())
+
+		gomega.Expect(aDRS).To(gomega.Equal(int32(3)), "plain DRS ordering alternates a and b")
+		gomega.Expect(aHB).To(gomega.BeNumerically(">=", 5), "historical borrowing favors the staler borrower a")
+	})
 })
+
+// writeContestChart writes a bar chart of the contested cpu each queue won
+// under plain DRS ordering and historical borrowing to ARTIFACTS, if set.
+func writeContestChart(aDRS, aHB int32, histDRS, histHB [2]float64) error {
+	dir := os.Getenv("ARTIFACTS")
+	if dir == "" {
+		return nil
+	}
+	html := fmt.Sprintf(contestChartTemplate, histDRS[0], histDRS[1], histHB[0], histHB[1], aDRS, aHB, 6-aDRS, 6-aHB)
+	return os.WriteFile(filepath.Join(dir, "historical-borrowing-contest.html"), []byte(html), 0o644)
+}
+
+const contestChartTemplate = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Historical borrowing vs plain DRS: contested capacity</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 24px; color: #222; }
+  .chart, p { max-width: 800px; }
+</style>
+</head>
+<body>
+<h1>Who gets contested capacity: plain DRS vs historical borrowing</h1>
+<p>Queue <b>a</b> borrows the whole Cohort (6 CPU) and stops, then queue <b>b</b> does the
+same. Both then queue equal demand while a lender frees 6 CPU one at a time. Plain DRS
+ordering only sees current borrowing, so it alternates between them. Historical borrowing
+also remembers that b borrowed more recently, so a gets the capacity.</p>
+<p>Remembered borrowing when the contest starts: plain DRS run a = %.2f, b = %.2f CPU;
+historical borrowing run a = %.2f, b = %.2f CPU.</p>
+<div class="chart"><canvas id="c"></canvas></div>
+<script>
+new Chart(document.getElementById('c'), {
+  type: 'bar',
+  data: {
+    labels: ['plain DRS (borrowingHistoryWeight: 0)', 'historical borrowing (borrowingHistoryWeight: 8)'],
+    datasets: [
+      { label: 'a (borrowed earlier)', data: [%d, %d], backgroundColor: '#d62728' },
+      { label: 'b (borrowed more recently)', data: [%d, %d], backgroundColor: '#1f77b4' }
+    ]
+  },
+  options: {
+    plugins: { title: { display: true, text: 'Contested CPU won by each queue (6 one-CPU workloads)' } },
+    scales: { y: { beginAtZero: true, max: 6, title: { display: true, text: 'CPU won' } } }
+  }
+});
+</script>
+</body>
+</html>
+`
