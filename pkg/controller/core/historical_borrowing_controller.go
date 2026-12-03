@@ -154,7 +154,7 @@ func newHistoricalBorrowingCQReconciler(
 		newObj:      func() *kueue.ClusterQueue { return &kueue.ClusterQueue{} },
 		fairSharing: func(cq *kueue.ClusterQueue) **kueue.FairSharingStatus { return &cq.Status.FairSharing },
 		sync: func(cc *schdcache.Cache, name string, status *kueue.HistoricalBorrowingStatus, now time.Time, leader bool) (*kueue.HistoricalBorrowingStatus, time.Duration, bool) {
-			return cc.SyncCQHistoricalBorrowing(kueue.ClusterQueueReference(name), status, now, leader)
+			return cc.SyncClusterQueueHistoricalBorrowing(kueue.ClusterQueueReference(name), status, now, leader)
 		},
 	}
 }

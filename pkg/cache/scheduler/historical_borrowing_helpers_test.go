@@ -60,7 +60,7 @@ func sampleCQAfter(c *Cache, name kueue.ClusterQueueReference, elapsed time.Dura
 	if clk, ok := c.hb.clock.(*testingclock.FakeClock); ok && at.After(clk.Now()) {
 		clk.SetTime(at)
 	}
-	status, _, sampled := c.SyncCQHistoricalBorrowing(name, nil, at, true)
+	status, _, sampled := c.SyncClusterQueueHistoricalBorrowing(name, nil, at, true)
 	return status, sampled
 }
 
@@ -80,7 +80,7 @@ func sampleCohortAfter(c *Cache, name kueue.CohortReference, elapsed time.Durati
 }
 
 func loadCQ(c *Cache, name kueue.ClusterQueueReference, status *kueue.HistoricalBorrowingStatus) {
-	c.SyncCQHistoricalBorrowing(name, status, hbNow(c), false)
+	c.SyncClusterQueueHistoricalBorrowing(name, status, hbNow(c), false)
 }
 
 func loadCohort(c *Cache, name kueue.CohortReference, status *kueue.HistoricalBorrowingStatus) {

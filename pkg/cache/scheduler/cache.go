@@ -513,7 +513,7 @@ func (c *Cache) AddClusterQueue(ctx context.Context, cq *kueue.ClusterQueue) err
 	if err != nil {
 		return err
 	}
-	c.loadCQHistoricalBorrowingOnAddLocked(cqImpl, cq.Status.FairSharing)
+	c.loadClusterQueueHistoricalBorrowingLocked(cqImpl, cq.Status.FairSharing)
 
 	// On controller restart, an add ClusterQueue event may come after
 	// add queue and workload, so here we explicitly list and add existing queues
@@ -600,6 +600,7 @@ func (c *Cache) resyncClusterQueueGaugeMetricsLocked(cq *clusterQueue) {
 	cq.resyncLocalQueueAdmittedActiveWorkloads(sets.KeySet(cq.localQueues))
 	if c.resourceMetricsEnabled {
 		cq.reportResourceMetrics(c.fairSharingEnabled)
+		c.reportClusterQueueHistoricalBorrowingMetricsLocked(cq)
 	}
 	for _, lq := range cq.localQueues {
 		c.resyncLocalQueueGaugeMetricsLocked(cq, lq)
@@ -656,7 +657,7 @@ func (c *Cache) ResyncCohortGaugeMetrics(log logr.Logger, cohortName kueue.Cohor
 		}
 		metrics.ReportCohortWeightedShare(cohort.Name, weightedShare, customLabelValues, c.roleTracker)
 	}
-	c.reportCohortHistoricalBorrowingValues(cohort)
+	c.reportCohortHistoricalBorrowingMetricsLocked(cohort)
 }
 
 func (c *Cache) DeleteClusterQueue(cq *kueue.ClusterQueue) {
@@ -693,7 +694,7 @@ func (c *Cache) DeleteClusterQueue(cq *kueue.ClusterQueue) {
 	parent := curCq.Parent()
 
 	c.hm.DeleteClusterQueue(cqName)
-	c.forgetCQHistoricalBorrowingLocked(cqName)
+	c.forgetClusterQueueHistoricalBorrowingLocked(cqName)
 	metrics.ClearCacheMetrics(cq.Name)
 	if features.Enabled(features.MetricsForCohorts) {
 		metrics.ClearClusterQueueInfo(cqName)
@@ -714,7 +715,7 @@ func (c *Cache) AddOrUpdateCohort(apiCohort *kueue.Cohort) error {
 	cohortName := kueue.CohortReference(apiCohort.Name)
 	c.hm.AddCohort(cohortName)
 	cohort := c.hm.Cohort(cohortName)
-	c.loadCohortHistoricalBorrowingOnAddLocked(cohort, apiCohort.Status.FairSharing)
+	c.loadCohortHistoricalBorrowingLocked(cohort, apiCohort.Status.FairSharing)
 	wasCyclic := hierarchy.HasCycle(cohort)
 	oldParent := cohort.Parent()
 	c.hm.UpdateCohortEdge(cohortName, apiCohort.Spec.ParentName)

@@ -315,7 +315,7 @@ func TestHistoricalBorrowingSubUnitPrecision(t *testing.T) {
 func TestHistoricalBorrowingSamplingClock(t *testing.T) {
 	interval := historicalBorrowingCfg().BorrowingSamplingInterval.Duration
 	sample := func(c *Cache, at time.Time) (time.Duration, bool) {
-		_, requeueAfter, sampled := c.SyncCQHistoricalBorrowing("cq", nil, at, true)
+		_, requeueAfter, sampled := c.SyncClusterQueueHistoricalBorrowing("cq", nil, at, true)
 		return requeueAfter, sampled
 	}
 
@@ -328,14 +328,14 @@ func TestHistoricalBorrowingSamplingClock(t *testing.T) {
 			t.Fatalf("before interval = (%v, %v), want (%v, false)", wait, sampled, interval/2)
 		}
 		at := hbBaseTime.Add(interval)
-		written, wait, sampled := cache.SyncCQHistoricalBorrowing("cq", nil, at, true)
+		written, wait, sampled := cache.SyncClusterQueueHistoricalBorrowing("cq", nil, at, true)
 		if !sampled || wait != interval || written == nil {
 			t.Fatalf("at interval = (%v, %v, %v), want sampled", written, wait, sampled)
 		}
 		want := cpuHistory(cqImpl.getResourceNode())
 		echoed := cpuHistoryStatus(1)
 		echoed.LastUpdate = written.LastUpdate
-		if _, wait, sampled := cache.SyncCQHistoricalBorrowing("cq", echoed, at.Add(interval/2), true); sampled || wait != interval/2 {
+		if _, wait, sampled := cache.SyncClusterQueueHistoricalBorrowing("cq", echoed, at.Add(interval/2), true); sampled || wait != interval/2 {
 			t.Fatalf("after echoed write = (%v, %v), want (%v, false)", wait, sampled, interval/2)
 		}
 		if got := cpuHistory(cqImpl.getResourceNode()); got != want {
@@ -348,7 +348,7 @@ func TestHistoricalBorrowingSamplingClock(t *testing.T) {
 		delete(cache.hb.lastSample, historicalSeededKey("cq", "cq"))
 		status := cpuHistoryStatus(8000)
 		status.LastUpdate = metav1.NewTime(hbBaseTime.Add(-halfLife))
-		cache.SyncCQHistoricalBorrowing("cq", status, hbBaseTime, false)
+		cache.SyncClusterQueueHistoricalBorrowing("cq", status, hbBaseTime, false)
 
 		if _, sampled := sample(cache, hbBaseTime); !sampled || cpuHistory(cache.hm.ClusterQueue("cq").getResourceNode()) != 4000 {
 			t.Fatalf("expected immediate half-life decay to 4000m")
@@ -356,7 +356,7 @@ func TestHistoricalBorrowingSamplingClock(t *testing.T) {
 
 		future := cpuHistoryStatus(8000)
 		future.LastUpdate = metav1.NewTime(hbBaseTime.Add(time.Hour))
-		cache.SyncCQHistoricalBorrowing("cq", future, hbBaseTime, false)
+		cache.SyncClusterQueueHistoricalBorrowing("cq", future, hbBaseTime, false)
 		if wait, sampled := sample(cache, hbBaseTime.Add(2*interval)); sampled || wait != interval {
 			t.Fatalf("future LastUpdate = (%v, %v), want (%v, false)", wait, sampled, interval)
 		}

@@ -114,7 +114,7 @@ func (c *Cache) loadIfNewerLocked(key string, rn *resourceNode, status *kueue.Hi
 	return true
 }
 
-func (c *Cache) loadHistoricalBorrowingOnAddLocked(key string, rn *resourceNode, fs *kueue.FairSharingStatus) bool {
+func (c *Cache) loadHistoricalBorrowingLocked(key string, rn *resourceNode, fs *kueue.FairSharingStatus) bool {
 	if !c.HistoricalBorrowingActive() {
 		return false
 	}
@@ -126,45 +126,45 @@ func (c *Cache) loadHistoricalBorrowingOnAddLocked(key string, rn *resourceNode,
 	return c.loadIfNewerLocked(key, rn, status, c.hb.clock.Now().Truncate(time.Second))
 }
 
-func (c *Cache) loadCQHistoricalBorrowingOnAddLocked(cq *clusterQueue, fs *kueue.FairSharingStatus) {
-	if c.loadHistoricalBorrowingOnAddLocked(historicalSeededKey("cq", string(cq.Name)), &cq.resourceNode, fs) {
-		c.reportCQHistoricalBorrowingLocked(cq)
+func (c *Cache) loadClusterQueueHistoricalBorrowingLocked(cq *clusterQueue, fs *kueue.FairSharingStatus) {
+	if c.loadHistoricalBorrowingLocked(historicalSeededKey("cq", string(cq.Name)), &cq.resourceNode, fs) {
+		c.refreshClusterQueueHistoricalBorrowingMetricsLocked(cq)
 	}
 }
 
-func (c *Cache) loadCohortHistoricalBorrowingOnAddLocked(cohort *cohort, fs *kueue.FairSharingStatus) {
-	if c.loadHistoricalBorrowingOnAddLocked(historicalSeededKey("cohort", string(cohort.Name)), &cohort.resourceNode, fs) {
-		c.reportCohortHistoricalBorrowingLocked(cohort)
+func (c *Cache) loadCohortHistoricalBorrowingLocked(cohort *cohort, fs *kueue.FairSharingStatus) {
+	if c.loadHistoricalBorrowingLocked(historicalSeededKey("cohort", string(cohort.Name)), &cohort.resourceNode, fs) {
+		c.refreshCohortHistoricalBorrowingMetricsLocked(cohort)
 	}
 }
 
-func (c *Cache) reportCQHistoricalBorrowingLocked(cq *clusterQueue) {
+func (c *Cache) refreshClusterQueueHistoricalBorrowingMetricsLocked(cq *clusterQueue) {
 	if !c.HistoricalBorrowingActive() || !c.resourceMetricsEnabled {
 		return
 	}
 	metrics.ClearClusterQueueHistoricalBorrowing(cq.Name)
-	cq.reportHistoricalBorrowingValues()
+	c.reportClusterQueueHistoricalBorrowingMetricsLocked(cq)
 }
 
-func (c *clusterQueue) reportHistoricalBorrowingValues() {
-	if len(c.resourceNode.HistoricalBorrowing) == 0 {
+func (c *Cache) reportClusterQueueHistoricalBorrowingMetricsLocked(cq *clusterQueue) {
+	if !c.HistoricalBorrowingActive() || len(cq.resourceNode.HistoricalBorrowing) == 0 {
 		return
 	}
-	clVals := c.GetCustomLabelValues()
-	for r, v := range c.resourceNode.HistoricalBorrowing {
-		metrics.ReportClusterQueueHistoricalBorrowing(c.Name, r, historicalBorrowingAPIUnits(r, v), clVals, c.roleTracker)
+	clVals := cq.GetCustomLabelValues()
+	for r, v := range cq.resourceNode.HistoricalBorrowing {
+		metrics.ReportClusterQueueHistoricalBorrowing(cq.Name, r, historicalBorrowingAPIUnits(r, v), clVals, c.roleTracker)
 	}
 }
 
-func (c *Cache) reportCohortHistoricalBorrowingLocked(cohort *cohort) {
+func (c *Cache) refreshCohortHistoricalBorrowingMetricsLocked(cohort *cohort) {
 	if !c.HistoricalBorrowingActive() {
 		return
 	}
 	metrics.ClearCohortHistoricalBorrowing(cohort.Name)
-	c.reportCohortHistoricalBorrowingValues(cohort)
+	c.reportCohortHistoricalBorrowingMetricsLocked(cohort)
 }
 
-func (c *Cache) reportCohortHistoricalBorrowingValues(cohort *cohort) {
+func (c *Cache) reportCohortHistoricalBorrowingMetricsLocked(cohort *cohort) {
 	if !c.HistoricalBorrowingActive() || len(cohort.resourceNode.HistoricalBorrowing) == 0 {
 		return
 	}
@@ -174,7 +174,7 @@ func (c *Cache) reportCohortHistoricalBorrowingValues(cohort *cohort) {
 	}
 }
 
-func (c *Cache) forgetCQHistoricalBorrowingLocked(name kueue.ClusterQueueReference) {
+func (c *Cache) forgetClusterQueueHistoricalBorrowingLocked(name kueue.ClusterQueueReference) {
 	key := historicalSeededKey("cq", string(name))
 	if _, ok := c.hb.lastSample[key]; ok {
 		delete(c.hb.lastSample, key)
@@ -235,7 +235,7 @@ func (c *Cache) syncHistoricalBorrowing(
 	return historicalBorrowingStatus(rn, now), interval, true
 }
 
-func (c *Cache) SyncCQHistoricalBorrowing(
+func (c *Cache) SyncClusterQueueHistoricalBorrowing(
 	name kueue.ClusterQueueReference,
 	status *kueue.HistoricalBorrowingStatus,
 	now time.Time,
@@ -248,7 +248,7 @@ func (c *Cache) SyncCQHistoricalBorrowing(
 			if cq == nil || (cq.HasParent() && hierarchy.HasCycle(cq.Parent())) {
 				return nil, false, nil
 			}
-			return &cq.resourceNode, cq.HasParent(), func() { c.reportCQHistoricalBorrowingLocked(cq) }
+			return &cq.resourceNode, cq.HasParent(), func() { c.refreshClusterQueueHistoricalBorrowingMetricsLocked(cq) }
 		},
 		status,
 		now,
@@ -269,7 +269,7 @@ func (c *Cache) SyncCohortHistoricalBorrowing(
 			if cohort == nil || !cohort.IsExplicit() || hierarchy.HasCycle(cohort) {
 				return nil, false, nil
 			}
-			return &cohort.resourceNode, cohort.HasParent(), func() { c.reportCohortHistoricalBorrowingLocked(cohort) }
+			return &cohort.resourceNode, cohort.HasParent(), func() { c.refreshCohortHistoricalBorrowingMetricsLocked(cohort) }
 		},
 		status,
 		now,

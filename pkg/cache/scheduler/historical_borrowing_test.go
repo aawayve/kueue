@@ -145,7 +145,7 @@ func TestHistoricalBorrowingNewerStatusWins(t *testing.T) {
 	}{
 		"clusterqueue": {
 			sync: func(c *Cache, s *kueue.HistoricalBorrowingStatus, at time.Time, leader bool) {
-				c.SyncCQHistoricalBorrowing("cq", s, at, leader)
+				c.SyncClusterQueueHistoricalBorrowing("cq", s, at, leader)
 			},
 			node: func(c *Cache) resourceNode { return c.hm.ClusterQueue("cq").getResourceNode() },
 			metricCount: func() int {
@@ -284,8 +284,8 @@ func TestHistoricalBorrowingSyncNoOp(t *testing.T) {
 			_ = cache.AddOrUpdateCohort(singleFlavorCohort())
 			_ = cache.AddClusterQueue(t.Context(), singleFlavorCQ())
 
-			if status, _, sampled := cache.SyncCQHistoricalBorrowing(tc.cqName, cpuHistoryStatus(5000), hbBaseTime, true); status != nil || sampled {
-				t.Fatalf("SyncCQHistoricalBorrowing = (%v, %v), want (nil, false)", status, sampled)
+			if status, _, sampled := cache.SyncClusterQueueHistoricalBorrowing(tc.cqName, cpuHistoryStatus(5000), hbBaseTime, true); status != nil || sampled {
+				t.Fatalf("SyncClusterQueueHistoricalBorrowing = (%v, %v), want (nil, false)", status, sampled)
 			}
 			if status, _, sampled := cache.SyncCohortHistoricalBorrowing(tc.cohortName, cpuHistoryStatus(5000), hbBaseTime, true); status != nil || sampled {
 				t.Fatalf("SyncCohortHistoricalBorrowing = (%v, %v), want (nil, false)", status, sampled)
